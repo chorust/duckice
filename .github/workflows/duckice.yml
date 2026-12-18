@@ -63,8 +63,11 @@ jobs:
           echo "$DUCKDB_CLI_SHA256  $cli_dir/duckdb.zip" | sha256sum --check
           unzip -q "$cli_dir/duckdb.zip" -d "$cli_dir"
           "$cli_dir/duckdb" --version
+          curl -fsSL --retry 3 -o "$cli_dir/spatial.gz" \
+            "https://extensions.duckdb.org/$DUCKDB_VERSION/linux_arm64/spatial.duckdb_extension.gz"
+          gzip -dc "$cli_dir/spatial.gz" > "$cli_dir/spatial.duckdb_extension"
           "$cli_dir/duckdb" -no-init -batch -bail -c \
-            "SET custom_extension_repository = 'https://extensions.duckdb.org'; INSTALL spatial; LOAD spatial;"
+            "INSTALL '$cli_dir/spatial.duckdb_extension'; LOAD spatial;"
           echo "$cli_dir" >> "$GITHUB_PATH"
 
       - name: Build release and run Rust and offline tests
