@@ -1,0 +1,866 @@
+// DuckIce table functions.
+//
+// Release builds register nothing yet (the user-facing read functions land in
+// T025/T035/T042); test builds additionally register the two probes required by
+// the M0 acceptance (T007/T012):
+//   duckice_test_https(url VARCHAR) -> TABLE(marker VARCHAR)
+//   duckice_test_geos(wkb BLOB)     -> TABLE(result VARCHAR)
+// Both are compiled only when DUCKICE_TESTING is defined, and the Rust side
+// rejects their op codes when built without the `test-probes` feature.
+
+#include "duckice_scan.hpp"
+
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/types/value.hpp"
+
+#include <cstring>
+#include <limits>
+#include <string_view>
+#include <unordered_set>
+
+namespace duckice {
+
+namespace {
+
+constexpr uint64_t MIB = 1024ULL * 1024ULL;
+constexpr uint64_t PER_REGION_MAX_WKB_BYTES = 1ULL * MIB;
+constexpr uint64_t PER_SCAN_MAX_WKB_BYTES = 16ULL * MIB;
+constexpr uint64_t PER_REGION_MAX_PAIRS = 65536ULL;
+constexpr uint64_t PER_SCAN_MAX_PAIRS = 1048576ULL;
+constexpr uint64_t PER_REGION_MAX_G_BYTES = 2ULL * MIB;
+constexpr uint64_t PER_SCAN_MAX_BUDGET_B = 64ULL * MIB;
+
+inline bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t &out) {
+	return !__builtin_add_overflow(a, b, &out);
+}
+
+inline bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t &out) {
+	return !__builtin_mul_overflow(a, b, &out);
+}
+
+struct WkbCounts {
+	uint64_t pairs = 0;
+	uint64_t rings = 0;
+	uint64_t polygons = 0;
+};
+
+class ReadOnlyWkbCursor {
+public:
+	ReadOnlyWkbCursor(const uint8_t *data_p, size_t len_p) : data(data_p), len(len_p), offset(0) {
+	}
+
+	size_t Remaining() const {
+		return len - offset;
+	}
+
+	uint8_t ReadU8() {
+		if (offset >= len) {
+			throw duckdb::InvalidInputException("read_icechunk_regions: WKB is truncated");
+		}
+		return data[offset++];
+	}
+
+	bool ReadLittleEndian() {
+		uint8_t order = ReadU8();
+		if (order == 0) {
+			return false;
+		}
+		if (order == 1) {
+			return true;
+		}
+		throw duckdb::InvalidInputException("read_icechunk_regions: invalid WKB byte order flag");
+	}
+
+	uint32_t ReadU32(bool little_endian) {
+		if (Remaining() < 4) {
+			throw duckdb::InvalidInputException("read_icechunk_regions: WKB is truncated");
+		}
+		const uint8_t *p = data + offset;
+		offset += 4;
+		if (little_endian) {
+			return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+		}
+		return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+	}
+
+	void SkipBytes(uint64_t count) {
+		if (count > static_cast<uint64_t>(Remaining())) {
+			throw duckdb::InvalidInputException("read_icechunk_regions: WKB count exceeds remaining bytes");
+		}
+		offset += static_cast<size_t>(count);
+	}
+
+	WkbCounts ReadPolygonBody(bool little_endian) {
+		uint32_t num_rings = ReadU32(little_endian);
+		if (num_rings == 0) {
+			throw duckdb::InvalidInputException("read_icechunk_regions: empty Polygon WKB is rejected");
+		}
+		uint64_t min_ring_bytes = 0;
+		if (!CheckedMulU64(num_rings, 4ULL, min_ring_bytes) || min_ring_bytes > static_cast<uint64_t>(Remaining())) {
+			throw duckdb::InvalidInputException("read_icechunk_regions: WKB polygon ring count exceeds remaining bytes");
+		}
+		WkbCounts counts;
+		counts.rings = num_rings;
+		counts.polygons = 1;
+		for (uint32_t r = 0; r < num_rings; ++r) {
+			uint32_t num_points = ReadU32(little_endian);
+			if (num_points == 0) {
+				throw duckdb::InvalidInputException("read_icechunk_regions: empty ring in Polygon WKB is rejected");
+			}
+			uint64_t coord_bytes = 0;
+			if (!CheckedMulU64(num_points, 16ULL, coord_bytes)) {
+				throw duckdb::InvalidInputException("read_icechunk_regions: WKB point byte count overflow");
+			}
+			SkipBytes(coord_bytes);
+			if (!CheckedAddU64(counts.pairs, num_points, counts.pairs)) {
+				throw duckdb::OutOfRangeException("read_icechunk_regions: WKB coordinate pair count overflow");
+			}
+		}
+		return counts;
+	}
+
+	WkbCounts ReadGeometry() {
+		bool little_endian = ReadLittleEndian();
+		uint32_t geom_type = ReadU32(little_endian);
+		if (geom_type == 3) {
+			return ReadPolygonBody(little_endian);
+		}
+		if (geom_type == 6) {
+			uint32_t num_polygons = ReadU32(little_endian);
+			if (num_polygons == 0) {
+				throw duckdb::InvalidInputException("read_icechunk_regions: empty MultiPolygon WKB is rejected");
+			}
+			uint64_t min_poly_bytes = 0;
+			if (!CheckedMulU64(num_polygons, 9ULL, min_poly_bytes) ||
+			    min_poly_bytes > static_cast<uint64_t>(Remaining())) {
+				throw duckdb::InvalidInputException("read_icechunk_regions: WKB multipolygon count exceeds remaining bytes");
+			}
+			WkbCounts total;
+			total.polygons = num_polygons;
+			for (uint32_t p = 0; p < num_polygons; ++p) {
+				bool child_le = ReadLittleEndian();
+				if (ReadU32(child_le) != 3) {
+					throw duckdb::InvalidInputException(
+					    "read_icechunk_regions: MultiPolygon member must be standard 2D Polygon (3)");
+				}
+				WkbCounts child = ReadPolygonBody(child_le);
+				if (!CheckedAddU64(total.pairs, child.pairs, total.pairs) ||
+				    !CheckedAddU64(total.rings, child.rings, total.rings)) {
+					throw duckdb::OutOfRangeException("read_icechunk_regions: WKB count overflow");
+				}
+			}
+			return total;
+		}
+		throw duckdb::InvalidInputException(
+		    "read_icechunk_regions: WKB must be standard 2D Polygon (3) or MultiPolygon (6)");
+	}
+
+private:
+	const uint8_t *data;
+	size_t len;
+	size_t offset;
+};
+
+WkbCounts CountWkbReadOnly(const uint8_t *data, size_t len) {
+	ReadOnlyWkbCursor cursor(data, len);
+	WkbCounts counts = cursor.ReadGeometry();
+	if (cursor.Remaining() != 0) {
+		throw duckdb::InvalidInputException("read_icechunk_regions: WKB contains trailing bytes");
+	}
+	return counts;
+}
+
+const duckdb::Value *GetNamedParam(const duckdb::TableFunctionBindInput &input, const char *name) {
+	auto it = input.named_parameters.find(name);
+	return it == input.named_parameters.end() ? nullptr : &it->second;
+}
+
+int64_t HoursToSeconds(const duckdb::Value &v, const char *fn_name, const char *param_name) {
+	if (!v.type().IsIntegral()) {
+		throw duckdb::BinderException(std::string(fn_name) + " " + param_name +
+		                              " must be an integer number of hours");
+	}
+	duckdb::Value big = v.DefaultCastAs(duckdb::LogicalType::BIGINT);
+	int64_t hours = duckdb::BigIntValue::Get(big);
+	if (hours < 0) {
+		throw duckdb::InvalidInputException(std::string(fn_name) + " " + param_name +
+		                                    " must be a non-negative integer");
+	}
+	int64_t seconds = 0;
+	if (__builtin_mul_overflow(hours, int64_t(3600), &seconds)) {
+		throw duckdb::InvalidInputException(std::string(fn_name) + " " + param_name +
+		                                    " overflows when converted to seconds");
+	}
+	return seconds;
+}
+
+void ValidateSource(const char *fn_name, const std::string &source, const std::string *catalog = nullptr) {
+	const auto bytes = [](const std::string &value) {
+		return DuckIceBytes{reinterpret_cast<const uint8_t *>(value.data()), value.size()};
+	};
+	if (duckice_validate_source(bytes(source), catalog ? bytes(*catalog) : DuckIceBytes{}) != 0) {
+		throw duckdb::BinderException(std::string(fn_name) +
+		    ": invalid source or catalog_url. Use an anonymous HTTPS URL and specify catalog_url only for a collection ID");
+	}
+}
+
+struct SharedReadParams {
+	std::string source;
+	std::string catalog_url;
+	std::string snapshot_id;
+	std::string variable;
+};
+
+SharedReadParams ParseSharedReadParams(const char *fn_name, const duckdb::TableFunctionBindInput &input,
+                                       DuckIceRequest &request) {
+	if (input.inputs.size() != 1 || input.inputs[0].type() != duckdb::LogicalType::VARCHAR ||
+	    input.inputs[0].IsNull()) {
+		throw duckdb::BinderException(std::string(fn_name) + " requires exactly one non-NULL VARCHAR source argument");
+	}
+	SharedReadParams out;
+	out.source = duckdb::StringValue::Get(input.inputs[0]);
+
+	const duckdb::Value *var = GetNamedParam(input, "variable");
+	if (!var || var->IsNull()) {
+		throw duckdb::BinderException(std::string(fn_name) + " requires variable");
+	}
+	out.variable = duckdb::StringValue::Get(var->DefaultCastAs(duckdb::LogicalType::VARCHAR));
+
+	if (const duckdb::Value *snap = GetNamedParam(input, "snapshot_id")) {
+		if (snap->IsNull()) {
+			throw duckdb::BinderException(std::string(fn_name) + ": explicit NULL is not allowed for snapshot_id");
+		}
+		out.snapshot_id = duckdb::StringValue::Get(snap->DefaultCastAs(duckdb::LogicalType::VARCHAR));
+		if (out.snapshot_id.empty()) {
+			throw duckdb::BinderException(std::string(fn_name) + " snapshot_id must not be empty");
+		}
+		request.flags |= DUCKICE_FLAG_EXPLICIT_SNAPSHOT;
+	}
+
+	if (const duckdb::Value *cat = GetNamedParam(input, "catalog_url")) {
+		if (cat->IsNull()) {
+			throw duckdb::BinderException(std::string(fn_name) + ": explicit NULL is not allowed for catalog_url");
+		}
+		out.catalog_url = duckdb::StringValue::Get(cat->DefaultCastAs(duckdb::LogicalType::VARCHAR));
+		ValidateSource(fn_name, out.source, &out.catalog_url);
+		request.flags |= DUCKICE_FLAG_COLLECTION_ID;
+	} else {
+		ValidateSource(fn_name, out.source);
+	}
+
+	const duckdb::Value *init = GetNamedParam(input, "init_time");
+	if (!init || init->IsNull()) {
+		throw duckdb::BinderException(std::string(fn_name) + " requires init_time");
+	}
+	duckdb::Value init_ts = init->DefaultCastAs(duckdb::LogicalType::TIMESTAMP_TZ);
+	if (!init_ts.DefaultTryCastAs(duckdb::LogicalType::TIMESTAMP_TZ)) {
+		throw duckdb::BinderException(std::string(fn_name) + " init_time must be a TIMESTAMP WITH TIME ZONE");
+	}
+	request.init_us = duckdb::TimestampValue::Get(init_ts).value;
+
+	const duckdb::Value *lead = GetNamedParam(input, "lead_hours");
+	if (!lead || lead->IsNull()) {
+		throw duckdb::BinderException(std::string(fn_name) + " requires lead_hours");
+	}
+	int64_t min_sec = 0;
+	if (const duckdb::Value *min_lead = GetNamedParam(input, "min_lead_hours")) {
+		if (min_lead->IsNull()) {
+			throw duckdb::BinderException(std::string(fn_name) + ": explicit NULL is not allowed for min_lead_hours");
+		}
+		min_sec = HoursToSeconds(*min_lead, fn_name, "min_lead_hours");
+	}
+	request.min_sec = min_sec;
+	request.max_sec = HoursToSeconds(*lead, fn_name, "lead_hours");
+	if (request.max_sec < request.min_sec) {
+		throw duckdb::InvalidInputException(std::string(fn_name) +
+		                                    " lead_hours must not be smaller than min_lead_hours");
+	}
+	return out;
+}
+
+void AppendBaseReadSchema(duckdb::vector<duckdb::LogicalType> &return_types, duckdb::vector<std::string> &names) {
+	return_types = {duckdb::LogicalType::VARCHAR,      duckdb::LogicalType::VARCHAR,
+	                duckdb::LogicalType::VARCHAR,      duckdb::LogicalType::VARCHAR,
+	                duckdb::LogicalType::TIMESTAMP_TZ, duckdb::LogicalType::BIGINT,
+	                duckdb::LogicalType::TIMESTAMP_TZ, duckdb::LogicalType::DOUBLE,
+	                duckdb::LogicalType::DOUBLE,       duckdb::LogicalType::FLOAT};
+	names = {"repo_uri",  "snapshot_id",   "variable",   "units",    "init_time",
+	         "lead_time_sec", "valid_time", "latitude", "longitude", "value"};
+}
+
+} // namespace
+
+// T025: `read_icechunk(source, catalog_url := ?, snapshot_id := ?, variable := ,
+// init_time := , min_lead_hours := 0, lead_hours := , <point | bbox>)`.
+//
+// Binding is offline: it validates parameter shapes first, then checks
+// external-access permission (the shared scan shell re-checks in init_global),
+// and stores an immutable copy of the request.
+static duckdb::unique_ptr<duckdb::FunctionData> ReadBind(duckdb::ClientContext &context,
+                                                         duckdb::TableFunctionBindInput &input,
+                                                         duckdb::vector<duckdb::LogicalType> &return_types,
+                                                         duckdb::vector<std::string> &names) {
+	DuckIceRequest request;
+	std::memset(&request, 0, sizeof(request));
+	request.abi = DUCKICE_ABI_VERSION;
+	request.size = sizeof(DuckIceRequest);
+	SharedReadParams shared = ParseSharedReadParams("read_icechunk", input, request);
+
+	const duckdb::Value *lat = GetNamedParam(input, "latitude");
+	const duckdb::Value *lon = GetNamedParam(input, "longitude");
+	const duckdb::Value *bbox = GetNamedParam(input, "bbox");
+	const int64_t selections = (lat || lon ? 1 : 0) + (bbox ? 1 : 0);
+	if (selections != 1) {
+		throw duckdb::BinderException("read_icechunk requires exactly one spatial selection: latitude/longitude or bbox");
+	}
+	if (lat || lon) {
+		if (!lat || !lon || lat->IsNull() || lon->IsNull()) {
+			throw duckdb::BinderException("read_icechunk latitude and longitude must be given together");
+		}
+		request.op = DUCKICE_OP_POINT;
+		request.xy[0] = duckdb::DoubleValue::Get(lon->DefaultCastAs(duckdb::LogicalType::DOUBLE));
+		request.xy[1] = duckdb::DoubleValue::Get(lat->DefaultCastAs(duckdb::LogicalType::DOUBLE));
+	} else {
+		if (bbox->IsNull()) {
+			throw duckdb::BinderException("read_icechunk bbox must not be NULL");
+		}
+		const auto &children = duckdb::ListValue::GetChildren(*bbox);
+		if (children.size() != 4) {
+			throw duckdb::BinderException("read_icechunk bbox must have four values [west, south, east, north]");
+		}
+		for (idx_t i = 0; i < 4; i++) {
+			if (children[i].IsNull()) {
+				throw duckdb::BinderException("read_icechunk bbox values must not be NULL");
+			}
+			request.xy[i] = duckdb::DoubleValue::Get(children[i].DefaultCastAs(duckdb::LogicalType::DOUBLE));
+		}
+		request.op = DUCKICE_OP_BBOX;
+	}
+
+	RequireExternalAccess(context);
+
+	auto bound = std::make_unique<BoundRequest>(request);
+	bound->source = std::move(shared.source);
+	bound->catalog_url = std::move(shared.catalog_url);
+	bound->snapshot_id = std::move(shared.snapshot_id);
+	bound->variable = std::move(shared.variable);
+	bound->RebindPointers();
+	AppendBaseReadSchema(return_types, names);
+	return duckdb::make_uniq<ScanBindData>(std::move(bound), "read_icechunk");
+}
+
+// T035: `read_icechunk_regions(source, regions := STRUCT(id VARCHAR, wkb BLOB)[],
+// region_crs := 'grid_lonlat', method := 'points', <shared named parameters>)`.
+//
+// The host validates all parameters and runs the full read-only geometry input
+// budget preflight before copying any region payloads or checking permissions.
+static duckdb::unique_ptr<duckdb::FunctionData> RegionsBind(duckdb::ClientContext &context,
+                                                            duckdb::TableFunctionBindInput &input,
+                                                            duckdb::vector<duckdb::LogicalType> &return_types,
+                                                            duckdb::vector<std::string> &names) {
+	DuckIceRequest request;
+	std::memset(&request, 0, sizeof(request));
+	request.abi = DUCKICE_ABI_VERSION;
+	request.size = sizeof(DuckIceRequest);
+	request.op = DUCKICE_OP_REGIONS;
+	SharedReadParams shared = ParseSharedReadParams("read_icechunk_regions", input, request);
+
+	if (GetNamedParam(input, "latitude") || GetNamedParam(input, "longitude") || GetNamedParam(input, "bbox")) {
+		throw duckdb::BinderException("read_icechunk_regions does not accept latitude/longitude or bbox");
+	}
+	const duckdb::Value *regions = GetNamedParam(input, "regions");
+	if (!regions || regions->IsNull()) {
+		throw duckdb::BinderException("read_icechunk_regions requires regions");
+	}
+	const duckdb::Value *crs = GetNamedParam(input, "region_crs");
+	if (!crs || crs->IsNull() ||
+	    duckdb::StringValue::Get(crs->DefaultCastAs(duckdb::LogicalType::VARCHAR)) != "grid_lonlat") {
+		throw duckdb::BinderException("read_icechunk_regions requires region_crs = 'grid_lonlat'");
+	}
+	if (const duckdb::Value *method = GetNamedParam(input, "method")) {
+		if (method->IsNull()) {
+			throw duckdb::BinderException("read_icechunk_regions: explicit NULL is not allowed for method");
+		}
+		if (duckdb::StringValue::Get(method->DefaultCastAs(duckdb::LogicalType::VARCHAR)) != "points") {
+			throw duckdb::BinderException("read_icechunk_regions only supports method = 'points'");
+		}
+	}
+	const auto &list_type = regions->type();
+	if (list_type.id() != duckdb::LogicalTypeId::LIST ||
+	    duckdb::ListType::GetChildType(list_type).id() != duckdb::LogicalTypeId::STRUCT) {
+		throw duckdb::BinderException("read_icechunk_regions regions must be a list of STRUCT(id VARCHAR, wkb BLOB)");
+	}
+	const auto &struct_type = duckdb::ListType::GetChildType(list_type);
+	const auto &children = duckdb::StructType::GetChildTypes(struct_type);
+	if (children.size() != 2 || children[0].second != duckdb::LogicalType::VARCHAR ||
+	    children[1].second != duckdb::LogicalType::BLOB) {
+		throw duckdb::BinderException("read_icechunk_regions regions must be STRUCT(id VARCHAR, wkb BLOB)");
+	}
+	const auto &entries = duckdb::ListValue::GetChildren(*regions);
+	if (entries.empty() || entries.size() > 4096) {
+		throw duckdb::BinderException("read_icechunk_regions requires between 1 and 4096 regions");
+	}
+
+	// Pass 1 (pre-copy): validate non-NULL elements/fields, case-sensitive unique
+	// non-blank IDs, and raw WKB/base-B byte budgets before allocating copies.
+	uint64_t total_wkb = 0;
+	uint64_t raw_base_b = 0;
+	std::unordered_set<std::string_view> seen_ids;
+	seen_ids.reserve(entries.size());
+	for (const auto &entry : entries) {
+		if (entry.IsNull()) {
+			throw duckdb::BinderException("read_icechunk_regions region elements must not be NULL");
+		}
+		const auto &fields = duckdb::StructValue::GetChildren(entry);
+		if (fields[0].IsNull() || fields[1].IsNull()) {
+			throw duckdb::BinderException("read_icechunk_regions region id and wkb must not be NULL");
+		}
+		const auto &id_str = duckdb::StringValue::Get(fields[0]);
+		if (id_str.empty() || id_str.find_first_not_of(" \t\r\n") == std::string::npos) {
+			throw duckdb::BinderException("read_icechunk_regions region ids must be non-blank");
+		}
+		const auto raw = fields[1].GetValueUnsafe<duckdb::string_t>();
+		const uint64_t wkb_len = static_cast<uint64_t>(raw.GetSize());
+		if (wkb_len > PER_REGION_MAX_WKB_BYTES) {
+			throw duckdb::OutOfRangeException("read_icechunk_regions region WKB exceeds 1 MiB");
+		}
+		if (!CheckedAddU64(total_wkb, wkb_len, total_wkb) || total_wkb > PER_SCAN_MAX_WKB_BYTES) {
+			throw duckdb::OutOfRangeException("read_icechunk_regions total WKB exceeds 16 MiB");
+		}
+		uint64_t sum_len = 0;
+		uint64_t doubled = 0;
+		uint64_t base_entry = 0;
+		if (!CheckedAddU64(static_cast<uint64_t>(id_str.size()), wkb_len, sum_len) ||
+		    !CheckedMulU64(sum_len, 2ULL, doubled) || !CheckedAddU64(doubled, 128ULL, base_entry) ||
+		    !CheckedAddU64(raw_base_b, base_entry, raw_base_b) || raw_base_b > PER_SCAN_MAX_BUDGET_B) {
+			throw duckdb::OutOfRangeException("read_icechunk_regions geometry input budget B exceeds 64 MiB");
+		}
+	}
+
+	// Pass 2 (pre-copy): check ID uniqueness on borrowed strings and use a
+	// read-only WKB cursor to check counts, per-region G and total B.
+	uint64_t total_pairs = 0;
+	uint64_t total_budget_b = 0;
+	for (const auto &entry : entries) {
+		const auto &fields = duckdb::StructValue::GetChildren(entry);
+		const auto &id_str = duckdb::StringValue::Get(fields[0]);
+		if (!seen_ids.insert(id_str).second) {
+			throw duckdb::BinderException("read_icechunk_regions region ids must be unique");
+		}
+		const auto raw = fields[1].GetValueUnsafe<duckdb::string_t>();
+		const uint64_t wkb_len = static_cast<uint64_t>(raw.GetSize());
+		WkbCounts counts = CountWkbReadOnly(reinterpret_cast<const uint8_t *>(raw.GetData()), raw.GetSize());
+		if (counts.pairs > PER_REGION_MAX_PAIRS) {
+			throw duckdb::OutOfRangeException("read_icechunk_regions region coordinate pairs exceed 65,536");
+		}
+		uint64_t g_pairs = 0, g_rings = 0, g_polys = 0, g_tmp = 0, g_bytes = 0;
+		if (!CheckedMulU64(counts.pairs, 24ULL, g_pairs) || !CheckedMulU64(counts.rings, 64ULL, g_rings) ||
+		    !CheckedMulU64(counts.polygons, 128ULL, g_polys) || !CheckedAddU64(g_pairs, g_rings, g_tmp) ||
+		    !CheckedAddU64(g_tmp, g_polys, g_bytes) || g_bytes > PER_REGION_MAX_G_BYTES) {
+			throw duckdb::OutOfRangeException("read_icechunk_regions region preprocessing estimate G exceeds 2 MiB");
+		}
+		if (!CheckedAddU64(total_pairs, counts.pairs, total_pairs) || total_pairs > PER_SCAN_MAX_PAIRS) {
+			throw duckdb::OutOfRangeException("read_icechunk_regions total coordinate pairs exceed 1,048,576");
+		}
+		uint64_t sum_len = 0, doubled = 0, with_g = 0, entry_b = 0;
+		if (!CheckedAddU64(static_cast<uint64_t>(id_str.size()), wkb_len, sum_len) ||
+		    !CheckedMulU64(sum_len, 2ULL, doubled) || !CheckedAddU64(doubled, g_bytes, with_g) ||
+		    !CheckedAddU64(with_g, 128ULL, entry_b) || !CheckedAddU64(total_budget_b, entry_b, total_budget_b) ||
+		    total_budget_b > PER_SCAN_MAX_BUDGET_B) {
+			throw duckdb::OutOfRangeException("read_icechunk_regions geometry input budget B exceeds 64 MiB");
+		}
+	}
+
+	RequireExternalAccess(context);
+
+	// Only after full preflight and permission check, copy owned payloads.
+	auto bound = std::make_unique<BoundRequest>(request);
+	bound->source = std::move(shared.source);
+	bound->catalog_url = std::move(shared.catalog_url);
+	bound->snapshot_id = std::move(shared.snapshot_id);
+	bound->variable = std::move(shared.variable);
+	bound->regions.reserve(entries.size());
+	for (const auto &entry : entries) {
+		const auto &fields = duckdb::StructValue::GetChildren(entry);
+		std::string id = duckdb::StringValue::Get(fields[0]);
+		const auto raw = fields[1].GetValueUnsafe<duckdb::string_t>();
+		std::string wkb(raw.GetData(), raw.GetSize());
+		bound->regions.emplace_back(std::move(id), std::move(wkb));
+	}
+	bound->Mutate().op = DUCKICE_OP_REGIONS;
+	bound->RebindPointers();
+	AppendBaseReadSchema(return_types, names);
+	return_types.push_back(duckdb::LogicalType::VARCHAR);
+	names.push_back("region_id");
+	return duckdb::make_uniq<ScanBindData>(std::move(bound), "read_icechunk_regions");
+}
+
+// T042: `icechunk_catalog(catalog_url)` and `icechunk_variables(collection_id, catalog_url := )`.
+// Binding validates arguments offline first, then checks external-access permission.
+static duckdb::unique_ptr<duckdb::FunctionData> CatalogBind(duckdb::ClientContext &context,
+                                                            duckdb::TableFunctionBindInput &input,
+                                                            duckdb::vector<duckdb::LogicalType> &return_types,
+                                                            duckdb::vector<std::string> &names) {
+	if (input.inputs.size() != 1 || input.inputs[0].type() != duckdb::LogicalType::VARCHAR ||
+	    input.inputs[0].IsNull()) {
+		throw duckdb::BinderException("icechunk_catalog requires exactly one VARCHAR catalog_url");
+	}
+	std::string catalog_url = duckdb::StringValue::Get(input.inputs[0]);
+	ValidateSource("icechunk_catalog", catalog_url);
+	RequireExternalAccess(context);
+	DuckIceRequest request;
+	std::memset(&request, 0, sizeof(request));
+	request.abi = DUCKICE_ABI_VERSION;
+	request.size = sizeof(DuckIceRequest);
+	request.op = DUCKICE_OP_CATALOG;
+	auto bound = std::make_unique<BoundRequest>(request);
+	bound->catalog_url = std::move(catalog_url);
+	bound->RebindPointers();
+	return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+	                duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+	                duckdb::LogicalType::VARCHAR, duckdb::LogicalType::LIST(duckdb::LogicalType::VARCHAR),
+	                duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR};
+	names = {"catalog_url", "collection_id", "version", "title", "repo_uri", "license",
+	         "grid_hint",   "time_axes",     "status",  "reason"};
+	return duckdb::make_uniq<ScanBindData>(std::move(bound), "icechunk_catalog");
+}
+
+static duckdb::unique_ptr<duckdb::FunctionData> VariablesBind(duckdb::ClientContext &context,
+                                                              duckdb::TableFunctionBindInput &input,
+                                                              duckdb::vector<duckdb::LogicalType> &return_types,
+                                                              duckdb::vector<std::string> &names) {
+	if (input.inputs.size() != 1 || input.inputs[0].type() != duckdb::LogicalType::VARCHAR ||
+	    input.inputs[0].IsNull()) {
+		throw duckdb::BinderException("icechunk_variables requires exactly one VARCHAR collection_id");
+	}
+	auto catalog = input.named_parameters.find("catalog_url");
+	if (catalog == input.named_parameters.end() || catalog->second.IsNull()) {
+		throw duckdb::BinderException("icechunk_variables requires catalog_url");
+	}
+	std::string collection_id = duckdb::StringValue::Get(input.inputs[0]);
+	std::string catalog_url = duckdb::StringValue::Get(catalog->second.DefaultCastAs(duckdb::LogicalType::VARCHAR));
+	ValidateSource("icechunk_variables", collection_id, &catalog_url);
+	RequireExternalAccess(context);
+	DuckIceRequest request;
+	std::memset(&request, 0, sizeof(request));
+	request.abi = DUCKICE_ABI_VERSION;
+	request.size = sizeof(DuckIceRequest);
+	request.op = DUCKICE_OP_VARIABLES;
+	request.flags = DUCKICE_FLAG_COLLECTION_ID;
+	auto bound = std::make_unique<BoundRequest>(request);
+	bound->source = std::move(collection_id);
+	bound->catalog_url = std::move(catalog_url);
+	bound->RebindPointers();
+	return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::LIST(duckdb::LogicalType::VARCHAR),
+	                duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR};
+	names = {"variable", "dimensions", "units", "status", "reason"};
+	return duckdb::make_uniq<ScanBindData>(std::move(bound), "icechunk_variables");
+}
+
+static void RegisterReadFunctions(duckdb::ExtensionLoader &loader) {
+	duckdb::TableFunction catalog_fn = MakeScanFunction("icechunk_catalog", {duckdb::LogicalType::VARCHAR}, CatalogBind);
+	loader.RegisterFunction(catalog_fn);
+	duckdb::TableFunction variables_fn = MakeScanFunction("icechunk_variables", {duckdb::LogicalType::VARCHAR}, VariablesBind);
+	variables_fn.named_parameters["catalog_url"] = duckdb::LogicalType::VARCHAR;
+	loader.RegisterFunction(variables_fn);
+	duckdb::TableFunction read = MakeScanFunction("read_icechunk", {duckdb::LogicalType::VARCHAR}, ReadBind);
+	read.named_parameters["catalog_url"] = duckdb::LogicalType::VARCHAR;
+	read.named_parameters["snapshot_id"] = duckdb::LogicalType::VARCHAR;
+	read.named_parameters["variable"] = duckdb::LogicalType::VARCHAR;
+	read.named_parameters["init_time"] = duckdb::LogicalType::TIMESTAMP_TZ;
+	read.named_parameters["min_lead_hours"] = duckdb::LogicalType::ANY;
+	read.named_parameters["lead_hours"] = duckdb::LogicalType::ANY;
+	read.named_parameters["latitude"] = duckdb::LogicalType::DOUBLE;
+	read.named_parameters["longitude"] = duckdb::LogicalType::DOUBLE;
+	read.named_parameters["bbox"] = duckdb::LogicalType::LIST(duckdb::LogicalType::DOUBLE);
+	loader.RegisterFunction(read);
+
+	duckdb::TableFunction regions = MakeScanFunction(
+	    "read_icechunk_regions", {duckdb::LogicalType::VARCHAR}, RegionsBind);
+	regions.named_parameters["catalog_url"] = duckdb::LogicalType::VARCHAR;
+	regions.named_parameters["snapshot_id"] = duckdb::LogicalType::VARCHAR;
+	regions.named_parameters["variable"] = duckdb::LogicalType::VARCHAR;
+	regions.named_parameters["init_time"] = duckdb::LogicalType::TIMESTAMP_TZ;
+	regions.named_parameters["min_lead_hours"] = duckdb::LogicalType::ANY;
+	regions.named_parameters["lead_hours"] = duckdb::LogicalType::ANY;
+	regions.named_parameters["regions"] = duckdb::LogicalType::LIST(duckdb::LogicalType::STRUCT(
+	    {{"id", duckdb::LogicalType::VARCHAR}, {"wkb", duckdb::LogicalType::BLOB}}));
+	regions.named_parameters["region_crs"] = duckdb::LogicalType::VARCHAR;
+	regions.named_parameters["method"] = duckdb::LogicalType::VARCHAR;
+	loader.RegisterFunction(regions);
+}
+
+#ifdef DUCKICE_TESTING
+// T012: the M0 probes. Both go through the same scan shell as production reads
+// (bind checks permission, init_global re-checks it and starts the Rust scan).
+static duckdb::unique_ptr<duckdb::FunctionData> ProbeBind(duckdb::ClientContext &context,
+                                                           duckdb::TableFunctionBindInput &input,
+                                                           duckdb::vector<duckdb::LogicalType> &return_types,
+                                                           duckdb::vector<std::string> &names) {
+	RequireExternalAccess(context);
+	if (input.inputs.size() != 1) {
+		throw duckdb::BinderException("DuckIce probe takes exactly one argument");
+	}
+	auto &value = input.inputs[0];
+	DuckIceRequest request;
+	std::memset(&request, 0, sizeof(request));
+	request.abi = DUCKICE_ABI_VERSION;
+	request.size = sizeof(DuckIceRequest);
+	std::string source;
+	std::string wkb;
+	if (value.IsNull()) {
+		throw duckdb::BinderException("DuckIce probe argument must not be NULL");
+	}
+	if (value.type() == duckdb::LogicalType::VARCHAR) {
+		source = duckdb::StringValue::Get(value);
+		request.op = DUCKICE_OP_TEST_HTTPS;
+	} else if (value.type() == duckdb::LogicalType::BLOB) {
+		// A BLOB Value holds raw bytes in its string_t; the unsafe getter exposes
+		// them without the escaped rendering that GetValue<string> applies.
+		const duckdb::string_t raw = value.GetValueUnsafe<duckdb::string_t>();
+		wkb.assign(raw.GetData(), raw.GetSize());
+		request.op = DUCKICE_OP_TEST_GEOS;
+	} else {
+		throw duckdb::BinderException("DuckIce probe expects a VARCHAR URL or a BLOB WKB");
+	}
+	request.source.ptr = source.empty() ? nullptr : reinterpret_cast<const uint8_t *>(source.data());
+	request.source.len = source.size();
+	DuckIceRegion region;
+	std::memset(&region, 0, sizeof(region));
+	region.id.ptr = reinterpret_cast<const uint8_t *>("probe");
+	region.id.len = 5;
+	region.wkb.ptr = wkb.empty() ? nullptr : reinterpret_cast<const uint8_t *>(wkb.data());
+	region.wkb.len = wkb.size();
+	request.regions = wkb.empty() ? nullptr : &region;
+	request.region_count = wkb.empty() ? 0 : 1;
+	// BoundRequest deep-copies every byte field before `source`/`wkb` go out of scope.
+	auto bound = std::make_unique<BoundRequest>(request);
+	return_types.push_back(duckdb::LogicalType::VARCHAR);
+	names.push_back(request.op == DUCKICE_OP_TEST_HTTPS ? "marker" : "result");
+	return duckdb::make_uniq<ScanBindData>(std::move(bound), "duckice_test_probe");
+}
+
+// T006/T012: `duckice_test_host()` produces the fixed host-copy acceptance
+// contract of test/sql/host.test. Rows are built as DuckDB Values so nested
+// STRUCT/LIST/BLOB NULL semantics are exact, then delivered in 2048-row
+// chunks (2048 + 2048 + 7) so vector boundaries are crossed.
+struct HostTestGlobalState : public duckdb::GlobalTableFunctionState {
+	idx_t next_row = 0;
+	// Column-oriented rows so each output column is filled without a STRUCT cast.
+	duckdb::vector<duckdb::Value> row_id, event_time, numbers, nested, wkb, long_text, labels;
+};
+
+static std::string Repeat(const char *unit, idx_t times) {
+	std::string out;
+	for (idx_t i = 0; i < times; i++) {
+		out += unit;
+	}
+	return out;
+}
+
+// Decode a hex string into a BLOB value (little-endian WKB points in host.test).
+// `Value::BLOB(const string&)` interprets `\x..` escapes, so build from raw bytes.
+static duckdb::Value HexBlob(const char *hex) {
+	std::string bytes;
+	auto nib = [](char c) -> unsigned {
+		if (c >= '0' && c <= '9') {
+			return unsigned(c - '0');
+		}
+		return unsigned((c | 32) - 'a' + 10);
+	};
+	for (const char *p = hex; p[0] && p[1]; p += 2) {
+		bytes.push_back(static_cast<char>((nib(p[0]) << 4) | nib(p[1])));
+	}
+	return duckdb::Value::BLOB(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+}
+
+static duckdb::Value WkbPoint(double x, double y) {
+	std::string bytes;
+	bytes.push_back(1);
+	const uint32_t type = 1;
+	bytes.append(reinterpret_cast<const char *>(&type), 4);
+	bytes.append(reinterpret_cast<const char *>(&x), 8);
+	bytes.append(reinterpret_cast<const char *>(&y), 8);
+	return duckdb::Value::BLOB(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+}
+
+static const duckdb::LogicalType &NestedType() {
+	static duckdb::LogicalType type = duckdb::LogicalType::STRUCT(
+	    {{"label", duckdb::LogicalType::VARCHAR},
+	     {"numeric_values", duckdb::LogicalType::LIST(duckdb::LogicalType::DOUBLE)},
+	     {"payload", duckdb::LogicalType::BLOB}});
+	return type;
+}
+
+// A default-constructed Value is a SQLNULL; children of typed lists need a
+// NULL of the *child's* type so no cast is involved when the list is built.
+static duckdb::Value NullValue(const duckdb::LogicalType &type) {
+	duckdb::Value v(type);
+	return v;
+}
+
+static duckdb::vector<duckdb::Value> Doubles(std::initializer_list<double> values) {
+	duckdb::vector<duckdb::Value> out;
+	for (double v : values) {
+		out.push_back(duckdb::Value::DOUBLE(v));
+	}
+	return out;
+}
+
+static duckdb::vector<duckdb::Value> Strings(std::initializer_list<const char *> values) {
+	duckdb::vector<duckdb::Value> out;
+	for (const char *v : values) {
+		out.push_back(v ? duckdb::Value(v) : NullValue(duckdb::LogicalType::VARCHAR));
+	}
+	return out;
+}
+
+static duckdb::Value Nested(const std::string &label, duckdb::vector<duckdb::Value> numeric_values,
+                            duckdb::Value payload) {
+	duckdb::vector<duckdb::Value> values;
+	values.push_back(duckdb::Value(label));
+	values.push_back(duckdb::Value::LIST(duckdb::LogicalType::DOUBLE, std::move(numeric_values)));
+	values.push_back(std::move(payload));
+	return duckdb::Value::STRUCT(NestedType(), std::move(values));
+}
+
+static void BuildHostTestRows(HostTestGlobalState &state) {
+	using duckdb::Value;
+	const duckdb::LogicalType double_elem = duckdb::LogicalType::DOUBLE;
+	const duckdb::LogicalType varchar_elem = duckdb::LogicalType::VARCHAR;
+	const Value payload_point = HexBlob("01010000000000000000000CC00000000000002040");
+	const Value null_double = NullValue(duckdb::LogicalType::DOUBLE);
+	for (idx_t r = 0; r < 4103; r++) {
+		state.row_id.push_back(Value::BIGINT(static_cast<int64_t>(r)));
+		state.event_time.push_back(r == 2047 ? NullValue(duckdb::LogicalType::TIMESTAMP_TZ)
+		                                     : Value::TIMESTAMPTZ(duckdb::timestamp_tz_t(1735689600000000LL + static_cast<int64_t>(r) * 1000000LL)));
+		Value numbers;
+		Value nested;
+		Value wkb;
+		Value long_text;
+		Value labels;
+		switch (r) {
+		case 0:
+			numbers = Value::LIST(double_elem, duckdb::vector<Value>{Value::DOUBLE(1.25), null_double, Value::DOUBLE(3.5)});
+			nested = Nested("nested zero row", duckdb::vector<Value>{Value::DOUBLE(10.0), null_double, Value::DOUBLE(20.0)}, payload_point);
+			wkb = HexBlob("0101000000000000000000F03F0000000000000040");
+			long_text = Value("sentinel zero text");
+			labels = Value::LIST(varchar_elem, Strings({"zero first", nullptr, ""}));
+			break;
+		case 2047:
+			numbers = NullValue(duckdb::LogicalType::LIST(duckdb::LogicalType::DOUBLE));
+			nested = NullValue(NestedType());
+			wkb = HexBlob("010100000000000000000008400000000000001040");
+			long_text = Value("");
+			labels = Value::LIST(varchar_elem, duckdb::vector<Value>());
+			break;
+		case 2048:
+			numbers = Value::LIST(double_elem, duckdb::vector<Value>());
+			nested = Nested("nested boundary 2048", duckdb::vector<Value>(), payload_point);
+			wkb = HexBlob("010100000000000000000014400000000000001840");
+			long_text = Value(Repeat("L", 5000));
+			labels = NullValue(duckdb::LogicalType::LIST(duckdb::LogicalType::VARCHAR));
+			break;
+		case 4095: {
+			numbers = Value::LIST(double_elem, duckdb::vector<Value>{Value::DOUBLE(4095.25), null_double});
+			nested = Nested("nested boundary 4095", duckdb::vector<Value>{Value::DOUBLE(4095.25), null_double}, payload_point);
+			wkb = HexBlob("01010000000000000000001C400000000000002040");
+			long_text = Value("sentinel 4095 " + Repeat("P", 3000));
+			duckdb::vector<Value> items;
+			items.push_back(Value("item-0"));
+			items.push_back(NullValue(duckdb::LogicalType::VARCHAR));
+			items.push_back(Value(""));
+			for (idx_t k = 3; k <= 2049; k++) {
+				items.push_back(Value("item-" + std::to_string(k)));
+			}
+			labels = Value::LIST(varchar_elem, std::move(items));
+			break;
+		}
+		case 4096:
+			numbers = Value::LIST(double_elem, duckdb::vector<Value>{Value::DOUBLE(4096.25)});
+			nested = Nested("nested boundary 4096", duckdb::vector<Value>{Value::DOUBLE(4096.25)}, payload_point);
+			wkb = HexBlob("010100000000000000000022400000000000002440");
+			long_text = Value("sentinel 4096 " + Repeat("Z", 8193));
+			labels = Value::LIST(varchar_elem, Strings({"after 4096 first", "after 4096 second"}));
+			break;
+		default:
+			numbers = Value::LIST(double_elem, Doubles({static_cast<double>(r), static_cast<double>(r) + 0.5}));
+			nested = Nested("nested row " + std::to_string(r), Doubles({static_cast<double>(r)}), WkbPoint(-3.5, 8.25));
+			wkb = WkbPoint(0, 0);
+			long_text = Value("row " + std::to_string(r) + " variable text");
+			labels = Value::LIST(varchar_elem, duckdb::vector<Value>{Value("row-" + std::to_string(r)), Value("tail-" + std::to_string(r))});
+			break;
+		}
+		state.numbers.push_back(std::move(numbers));
+		state.nested.push_back(std::move(nested));
+		state.wkb.push_back(std::move(wkb));
+		state.long_text.push_back(std::move(long_text));
+		state.labels.push_back(std::move(labels));
+	}
+}
+
+static duckdb::unique_ptr<duckdb::FunctionData> HostTestBind(duckdb::ClientContext &context, duckdb::TableFunctionBindInput &input, duckdb::vector<duckdb::LogicalType> &return_types, duckdb::vector<std::string> &names) {
+	RequireExternalAccess(context);
+	if (!input.inputs.empty()) {
+		throw duckdb::BinderException("duckice_test_host takes no arguments");
+	}
+	return_types = {duckdb::LogicalType::BIGINT, duckdb::LogicalType::TIMESTAMP_TZ, duckdb::LogicalType::LIST(duckdb::LogicalType::DOUBLE), NestedType(), duckdb::LogicalType::BLOB, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::LIST(duckdb::LogicalType::VARCHAR)};
+	names = {"row_id", "event_time", "numbers", "nested", "wkb", "long_text", "labels"};
+	return duckdb::make_uniq<duckdb::TableFunctionData>();
+}
+
+static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> HostTestInit(duckdb::ClientContext &context, duckdb::TableFunctionInitInput &input) {
+	auto state = duckdb::make_uniq<HostTestGlobalState>();
+	BuildHostTestRows(*state);
+	return std::move(state);
+}
+
+static duckdb::unique_ptr<duckdb::LocalTableFunctionState> HostTestLocalInit(duckdb::ExecutionContext &context, duckdb::TableFunctionInitInput &input, duckdb::GlobalTableFunctionState *global_state) {
+	return duckdb::make_uniq<duckdb::LocalTableFunctionState>();
+}
+
+static void HostTestFunction(duckdb::ClientContext &context, duckdb::TableFunctionInput &input, duckdb::DataChunk &output) {
+	auto &state = input.global_state->Cast<HostTestGlobalState>();
+	idx_t remaining = state.row_id.size() - state.next_row;
+	if (remaining == 0) {
+		output.SetCardinality(0);
+		return;
+	}
+	idx_t count = duckdb::MinValue<idx_t>(remaining, idx_t(2048));
+	output.SetCardinality(count);
+	const duckdb::vector<duckdb::Value> *columns[] = {&state.row_id, &state.event_time, &state.numbers,
+	                                                 &state.nested,   &state.wkb,       &state.long_text, &state.labels};
+	for (idx_t c = 0; c < output.ColumnCount(); c++) {
+		auto &column = *columns[c];
+		for (idx_t i = 0; i < count; i++) {
+			output.SetValue(c, i, column[state.next_row + i]);
+		}
+	}
+	state.next_row += count;
+}
+
+static void RegisterProbeFunctions(duckdb::ExtensionLoader &loader) {
+	duckdb::TableFunction host("duckice_test_host", {}, HostTestFunction, HostTestBind, HostTestInit, HostTestLocalInit);
+	loader.RegisterFunction(host);
+
+	duckdb::TableFunction https = MakeScanFunction("duckice_test_https", {duckdb::LogicalType::VARCHAR}, ProbeBind);
+	duckdb::TableFunction geos = MakeScanFunction("duckice_test_geos", {duckdb::LogicalType::BLOB}, ProbeBind);
+	loader.RegisterFunction(https);
+	loader.RegisterFunction(geos);
+}
+#endif
+
+} // namespace duckice
+
+extern "C" {
+
+DUCKDB_CPP_EXTENSION_ENTRY(duckice, loader) {
+	loader.SetDescription("Read-only Icechunk data access for DuckDB.");
+	duckice::RegisterReadFunctions(loader);
+#ifdef DUCKICE_TESTING
+	duckice::RegisterProbeFunctions(loader);
+#endif
+}
+
+} // extern "C"

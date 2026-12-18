@@ -1,0 +1,244 @@
+# T016: read_icechunk contract against the local forecast fixture (T015).
+# The runner starts the loopback HTTPS fixture serving the generated repository
+# and substitutes {{repo_url}} plus {{snapshot_first}} / {{snapshot_second}}.
+# Everything here is offline; nothing contacts a public host.
+require duckice
+
+# DESCRIBE returns the fixed ten columns offline and sends no request.
+query TT rowsort
+SELECT column_name, column_type
+FROM (DESCRIBE SELECT * FROM read_icechunk('{{repo_url}}',
+    snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 3,
+    latitude := 0.0, longitude := 0.0))
+----
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+variable	VARCHAR
+units	VARCHAR
+init_time	TIMESTAMP WITH TIME ZONE
+lead_time_sec	BIGINT
+valid_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+longitude	DOUBLE
+value	FLOAT
+
+# Binding-time errors: no request is sent for any of these.
+statement error [(?i)(exactly one spatial|latitude and longitude|bbox)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 3)
+
+statement error [(?i)(exactly one spatial|latitude and longitude|bbox)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 3, latitude := 0.0, longitude := 0.0, bbox := [0.0, 0.0, 1.0, 1.0])
+
+statement error [(?i)(requires|lead_hours|argument|parameter)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(requires|variable|argument|parameter)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 3,
+    latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(smaller|min_lead|lead_hours|inverted|range)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    min_lead_hours := 5, lead_hours => 1, latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(catalog_url|conflict|source)]
+SELECT * FROM read_icechunk('{{repo_url}}', catalog_url := 'https://127.0.0.1:1/catalog.json',
+    snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 3,
+    latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(four|4|bbox)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 3, bbox := [0.0, 0.0, 1.0])
+
+# Explicit NULL is never treated as an omitted optional parameter.
+statement error [(?i)(explicit null|snapshot_id)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := NULL,
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 3, latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(explicit null|catalog_url)]
+SELECT * FROM read_icechunk('{{repo_url}}', catalog_url := NULL,
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 3, latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(explicit null|min_lead_hours)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    min_lead_hours := NULL, lead_hours => 3, latitude := 0.0, longitude := 0.0)
+
+# Origin point, first snapshot, leads 0..3 h: every 30-min step up to 10800 s is inside the closed range.
+query IITTT
+SELECT lead_time_sec, value, CAST(valid_time = init_time + to_seconds(lead_time_sec) AS INTEGER),
+       CAST(latitude = 0.0 AND longitude = 0.0 AS INTEGER), units
+FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 3, latitude := 0.0, longitude := 0.0)
+ORDER BY lead_time_sec
+----
+0	15.0	1	1	degree_Celsius
+1800	45.0	1	1	degree_Celsius
+3600	75.0	1	1	degree_Celsius
+5400	105.0	1	1	degree_Celsius
+7200	135.0	1	1	degree_Celsius
+9000	165.0	1	1	degree_Celsius
+10800	195.0	1	1	degree_Celsius
+
+# Snapshot id is carried through, and the second snapshot reports its own id.
+query TT
+SELECT DISTINCT snapshot_id, variable
+FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_second}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 3, latitude := 0.0, longitude := 0.0)
+----
+{{snapshot_second}}	temperature_2m
+
+# Closed lead window selects exactly the source values inside [1 h, 2 h].
+query I
+SELECT lead_time_sec
+FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    min_lead_hours := 1, lead_hours => 2, latitude := 0.0, longitude := 0.0)
+ORDER BY 1
+----
+3600
+5400
+7200
+
+# bbox [-1,-1,1,1] over the 5x6 grid selects 3 latitudes x 3 longitudes = 9 points for lead 0.
+query II
+SELECT count(*), count(DISTINCT (latitude, longitude))
+FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    min_lead_hours := 0, lead_hours => 0, bbox := [-1.0, -1.0, 1.0, 1.0])
+----
+9	9
+
+# Descending latitude axis stays descending in output; closed bounds include the edge points.
+query TTT
+SELECT CAST(latitude AS VARCHAR), CAST(longitude AS VARCHAR), CAST(value AS VARCHAR)
+FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 0, bbox := [-1.0, -1.0, 1.0, 1.0])
+LIMIT 3
+----
+1.0	-1.0	8.0
+1.0	0.0	9.0
+1.0	1.0	10.0
+
+# getvariable works for the VARCHAR source parameter.
+statement ok
+SET VARIABLE repo = '{{repo_url}}';
+
+query I
+SELECT count(*)
+FROM read_icechunk(getvariable('repo'), snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 1, latitude := 0.0, longitude := 0.0)
+----
+3
+
+# Execution-time errors: unknown snapshot, missing variable, absent init instant, absent point.
+statement error [(?i)(snapshot|code 5)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := 'ZZZZZZZZZZZZZZZZZZZZ',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 1, latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(nope|array|layout|code 6)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'nope', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 1, latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(init_time|instant|selection|code 7)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2024-01-01 00:00:00+00',
+    lead_hours => 1, latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(point|coordinate|selection|code 7)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 1, latitude := 0.1, longitude := 0.0)
+
+# JOIN with a plain table and COPY round trip.
+statement ok
+CREATE TABLE stations(name VARCHAR, lat DOUBLE, lon DOUBLE);
+
+statement ok
+INSERT INTO stations VALUES ('origin', 0.0, 0.0);
+
+query TT
+SELECT s.name, CAST(r.value AS VARCHAR)
+FROM stations s
+JOIN read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 0, latitude := 0.0, longitude := 0.0) r
+  ON r.latitude = s.lat AND r.longitude = s.lon
+----
+origin	15.0
+
+statement ok
+COPY (SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 3, latitude := 0.0, longitude := 0.0))
+TO '{{tmp_dir}}/point.parquet' (FORMAT PARQUET);
+
+query I
+SELECT count(*) FROM read_parquet('{{tmp_dir}}/point.parquet')
+----
+7
+
+# Missing values: the fixture has no NaN at the origin, but a missing cell must keep its row with NULL value.
+query II
+SELECT count(*), count(value)
+FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_second}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 0, bbox := [-3.0, -2.0, 2.0, 2.0])
+----
+30	29
+
+# Disabled external access: parameter errors still surface before permission checks.
+statement ok
+SET enable_external_access = false;
+
+statement error [(?i)lead_hours must be an integer]
+DESCRIBE SELECT * FROM read_icechunk('{{repo_url}}', variable := 'temperature_2m',
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours := 1.5, latitude := 0.0, longitude := 0.0);
+
+statement error [(?i)min_lead_hours must be an integer]
+DESCRIBE SELECT * FROM read_icechunk('{{repo_url}}', variable := 'temperature_2m',
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', min_lead_hours := -0.1, lead_hours := 1,
+    latitude := 0.0, longitude := 0.0);
+
+statement error [(?i)snapshot_id must not be empty]
+DESCRIBE SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '', variable := 'temperature_2m',
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours := 1, latitude := 0.0, longitude := 0.0);
+
+statement error [(?i)anonymous HTTPS]
+DESCRIBE SELECT * FROM icechunk_catalog('http://example.invalid/catalog.json');
+
+statement error [(?i)anonymous HTTPS]
+DESCRIBE SELECT * FROM icechunk_variables('example', catalog_url := 'https://user@example.invalid/catalog.json');
+
+statement error [(?i)(requires|lead_hours|binder)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    latitude := 0.0, longitude := 0.0)
+
+statement error [(?i)(access|permission|external)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours => 1, latitude := 0.0, longitude := 0.0)
+
+query I
+SELECT 1
+----
+1

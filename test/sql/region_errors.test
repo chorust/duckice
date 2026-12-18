@@ -1,0 +1,184 @@
+# T036: region input errors and limits for read_icechunk_regions against the
+# local forecast fixture ({{repo_url}} / {{snapshot_first}} placeholders).
+# Every case here fails before any repository request; the runner serves the
+# fixture over loopback HTTPS and the test build supplies the extension.
+require duckice
+require spatial
+
+# Fixed ten columns plus region_id.
+query TT rowsort
+SELECT column_name, column_type
+FROM (DESCRIBE SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB)]))
+----
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+variable	VARCHAR
+units	VARCHAR
+init_time	TIMESTAMP WITH TIME ZONE
+lead_time_sec	BIGINT
+valid_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+longitude	DOUBLE
+value	FLOAT
+region_id	VARCHAR
+
+# Binding-time errors: no request is sent.
+statement error [(?i)(requires region_crs|grid_lonlat)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB)])
+
+statement error [(?i)(only supports method|points)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', method := 'centroid',
+    regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB)])
+
+statement error [(?i)(unique|region ids)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat',
+    regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB),
+                struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))'))::BLOB)])
+
+statement error [(?i)(non-blank|blank|region ids)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := '   ', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))'))::BLOB)])
+
+statement error [(?i)(between 1 and 4096|regions)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := []::STRUCT(id VARCHAR, wkb BLOB)[])
+
+statement error [(?i)(does not accept|bbox|latitude|exactly one)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', bbox := [-1.0, -1.0, 1.0, 1.0],
+    regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))'))::BLOB)])
+
+statement error [(?i)(exactly one spatial|latitude|bbox|selection)]
+SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    latitude := 0.0, longitude := 0.0,
+    regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))'))::BLOB)])
+
+# Geometry input budget: a > 1 MiB WKB is rejected as resource before any
+# request. A valid polygon with 65,540 coordinate pairs (over the per-region
+# 1 MiB limit) is three concatenated valid polygons (~2.9 MiB in one region).
+statement ok
+SET VARIABLE big_wkb = ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB || ST_AsWKB(ST_Buffer(ST_GeomFromText('POINT(0 0)'), 0.5, 200000))::BLOB || ST_AsWKB(ST_Buffer(ST_GeomFromText('POINT(0 0)'), 0.5, 200000))::BLOB;
+
+statement error [(?i)(1 MiB|65,536|exceeds|resource|Out of Range)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'big', wkb := getvariable('big_wkb'))])
+
+# Invalid geometry: truncated WKB, self-intersecting ring, non-polygon.
+statement error [(?i)(truncated|region|WKB|Invalid)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'a', wkb := '\x00\x01'::BLOB)])
+
+statement error [(?i)(topologically valid|Self-intersection|region|Invalid)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 1.5,1.5 -1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB)])
+
+statement error [(?i)(Polygon|MultiPolygon|region|WKB|Invalid)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POINT (0 0)'))::BLOB)])
+
+statement error [(?i)(Polygon|MultiPolygon|region|WKB|Invalid)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('LINESTRING(0 0, 1 1)'))::BLOB)])
+
+# Explicit NULL for method, source conflict with catalog_url, pole contact, and >=180 deg span are rejected.
+statement error [(?i)(explicit null|method)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', method := NULL,
+    regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))'))::BLOB)])
+
+statement error [(?i)(catalog_url|conflict|source)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', catalog_url := 'https://127.0.0.1:1/catalog.json',
+    snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))'))::BLOB)])
+
+statement error [(?i)(pole|region|invalid)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'pole', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 80,1 80,1 90,0 90,0 80))'))::BLOB)])
+
+statement error [(?i)(180|span|longitude|region|invalid)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'wide', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-100 0,90 0,90 1,-100 1,-100 0))'))::BLOB)])
+
+# Case-sensitive region IDs: 'a' and 'A' are distinct.
+query I
+SELECT count(DISTINCT region_id)
+FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat',
+    regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB),
+                struct_pack(id := 'A', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB)])
+----
+2
+
+# Empty region must not mask variable or init_time errors.
+statement error [(?i)(nope|array|layout|code 6)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'nope', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'far', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((10 10,12 10,12 12,10 12,10 10))'))::BLOB)])
+
+statement error [(?i)(init_time|instant|selection|code 7)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2024-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'far', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((10 10,12 10,12 12,10 12,10 10))'))::BLOB)])
+
+# Valid rectangles: the same grid points as the bbox with the same extents.
+query II
+SELECT
+    (SELECT count(DISTINCT (latitude, longitude)) FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+        variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+        region_crs := 'grid_lonlat', regions := [struct_pack(id := 'r', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB)])),
+    (SELECT count(DISTINCT (latitude, longitude)) FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+        variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+        bbox := [-1.5, -1.5, 1.5, 1.5]))
+----
+9	9
+
+# An empty region yields zero rows; a region with only missing values keeps its rows with NULL value.
+query III
+SELECT
+    (SELECT count(*) FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+        variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+        region_crs := 'grid_lonlat', regions := [struct_pack(id := 'far', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((10 10,12 10,12 12,10 12,10 10))'))::BLOB)])),
+    (SELECT count(*) FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_second}}',
+        variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+        region_crs := 'grid_lonlat', regions := [struct_pack(id := 'nan', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-3.5 -2.5,2.5 -2.5,2.5 2.5,-3.5 2.5,-3.5 -2.5))'))::BLOB)])),
+    (SELECT count(value) FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_second}}',
+        variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+        region_crs := 'grid_lonlat', regions := [struct_pack(id := 'nan', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-3.5 -2.5,2.5 -2.5,2.5 2.5,-3.5 2.5,-3.5 -2.5))'))::BLOB)]))
+----
+0	30	29
+
+# External access disabled: binding fails with an access error and no request.
+statement ok
+SET enable_external_access = false;
+
+statement error [(?i)(access|permission|external)]
+SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
+    variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
+    region_crs := 'grid_lonlat', regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))'))::BLOB)])
+
+query I
+SELECT 1
+----
+1

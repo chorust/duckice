@@ -1,0 +1,24 @@
+# DuckIce workspace (001-read-icechunk, task T002).
+#
+# Layout: `crates/duckice-core` is the reader library (Icechunk sessions, Zarr
+# arrays, spatial selection), `crates/duckice-ffi` is the staticlib exported to
+# the C++ DuckDB table-function layer through the internal C ABI v1 recorded in
+# specs/001-read-icechunk/contracts/ffi-interface.md.
+#
+# Dependency versions and feature sets are the ones pinned in
+# specs/001-read-icechunk/research.md; this file must not drift from them.
+[workspace]
+members = ["crates/duckice-core", "crates/duckice-ffi"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+publish = false
+
+# T010: minimal local patches to the locked upstream crates (see docs/dependency-patches.md).
+[patch.crates-io]
+icechunk = { path = "vendor/icechunk-2.4.2" }
+object_store = { path = "vendor/object_store-0.14.3" }

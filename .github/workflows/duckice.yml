@@ -1,0 +1,216 @@
+name: DuckIce
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      run_online:
+        description: Run the public GFS point and region benchmarks
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: duckice-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  DUCKDB_VERSION: v1.5.5
+  DUCKDB_GIT_DESCRIBE: v1.5.5-0-gd8cdaa33
+  DUCKDB_CLI_SHA256: 02163197027a42149147364d31fa67cac82108517a4be43304a1cc226eaef07a
+
+jobs:
+  offline:
+    name: Build and offline regression (linux_arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev python3-venv unzip
+          python3 -m venv "$RUNNER_TEMP/duckice-python"
+          "$RUNNER_TEMP/duckice-python/bin/python" -m pip install \
+            duckdb==1.5.5 numpy==2.5.2 zarr==3.4.2 icechunk==2.4.2
+          echo "$RUNNER_TEMP/duckice-python/bin" >> "$GITHUB_PATH"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Install matching DuckDB CLI and Spatial
+        run: |
+          cli_dir="$RUNNER_TEMP/duckdb-cli"
+          mkdir -p "$cli_dir"
+          curl -fsSL --retry 3 -o "$cli_dir/duckdb.zip" \
+            "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-arm64.zip"
+          echo "$DUCKDB_CLI_SHA256  $cli_dir/duckdb.zip" | sha256sum --check
+          unzip -q "$cli_dir/duckdb.zip" -d "$cli_dir"
+          "$cli_dir/duckdb" --version
+          "$cli_dir/duckdb" -no-init -batch -bail -c \
+            "SET custom_extension_repository = 'https://extensions.duckdb.org'; INSTALL spatial; LOAD spatial;"
+          echo "$cli_dir" >> "$GITHUB_PATH"
+
+      - name: Build release and run Rust and offline tests
+        run: |
+          mkdir -p artifacts
+          cmake -S . -B build/release -DOVERRIDE_GIT_DESCRIBE="$DUCKDB_GIT_DESCRIBE"
+          cmake -S . -B build/test -DOVERRIDE_GIT_DESCRIBE="$DUCKDB_GIT_DESCRIBE"
+          make release 2>&1 | tee artifacts/release.log
+          cargo test --locked --workspace --all-features 2>&1 | tee artifacts/rust.log
+          make test-build 2>&1 | tee artifacts/test-build.log
+          make test-offline 2>&1 | tee artifacts/offline.log
+
+      - name: Verify release package and host platform
+        run: |
+          extension="$GITHUB_WORKSPACE/build/release/duckice.duckdb_extension"
+          duckdb -unsigned -no-init -batch -bail -csv -noheader -c \
+            "LOAD '$extension'; SELECT count(*) FROM duckdb_functions() WHERE function_name LIKE 'duckice_test_%';" \
+            | tee artifacts/release-probes.log
+          grep -qx '0' artifacts/release-probes.log
+          duckdb -no-init -batch -bail -csv -noheader -c 'SELECT platform FROM pragma_platform();' \
+            | tee artifacts/platform.log
+          grep -qx 'linux_arm64' artifacts/platform.log
+          readelf -d "$extension" | tee artifacts/dynamic-dependencies.log
+          if grep -qi 'NEEDED.*libgeos' artifacts/dynamic-dependencies.log; then
+            echo 'The extension must link GEOS statically.' >&2
+            exit 1
+          fi
+
+      - name: Stage the tested extension
+        run: |
+          mkdir -p dist
+          cp build/release/duckice.duckdb_extension dist/
+          cp "$(command -v duckdb)" dist/duckdb
+          sha256sum dist/duckice.duckdb_extension | cut -d ' ' -f 1 > dist/extension.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duckice-linux-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckice-offline-${{ runner.arch }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+
+  online:
+    name: Public GFS benchmarks (linux_arm64)
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_online)
+    needs: offline
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: duckice-linux-arm64
+          path: build/release
+
+      - name: Run benchmarks on the tested extension
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv
+          python3 -m venv "$RUNNER_TEMP/duckice-python"
+          "$RUNNER_TEMP/duckice-python/bin/python" -m pip install \
+            duckdb==1.5.5 numpy==2.5.2 zarr==3.4.2 icechunk==2.4.2
+          chmod +x build/release/duckdb
+          printf '%s  %s\n' "$(< build/release/extension.sha256)" build/release/duckice.duckdb_extension | sha256sum -c
+          mkdir -p artifacts
+          make test-online PYTHON="$RUNNER_TEMP/duckice-python/bin/python" DUCKDB="$PWD/build/release/duckdb" \
+            2>&1 | tee artifacts/online.log
+
+      - name: Upload benchmark logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckice-online-${{ runner.arch }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [offline, online]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: duckice-linux-arm64
+          path: dist
+
+      - name: Package the validated extension
+        run: |
+          checksum=$(< dist/extension.sha256)
+          printf '%s  %s\n' "$checksum" dist/duckice.duckdb_extension | sha256sum -c
+          package="duckice-$GITHUB_REF_NAME-duckdb-$DUCKDB_VERSION-linux_arm64"
+          mkdir -p release-assets
+          gzip -n -9 -c dist/duckice.duckdb_extension > "release-assets/$package.duckdb_extension.gz"
+          zip -qj "release-assets/$package.zip" dist/duckice.duckdb_extension
+          python3 - "$checksum" <<'PY' > release-assets/manifest.json
+          import json
+          import os
+          import sys
+
+          release = {
+              "extension": "duckice",
+              "extension_tag": os.environ["GITHUB_REF_NAME"],
+              "source_commit": os.environ["GITHUB_SHA"],
+          }
+          release["combinations"] = [{
+              **release,
+              "duckdb_version": os.environ["DUCKDB_VERSION"],
+              "platform": "linux_arm64",
+              "signed": False,
+              "extension_sha256": sys.argv[1],
+          }]
+          print(json.dumps(release, indent=2))
+          PY
+          cd release-assets
+          sha256sum -- *.gz *.zip manifest.json > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Verify draft assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd release-assets
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "DuckIce $GITHUB_REF_NAME" \
+            --notes "CI-verified unsigned extension for DuckDB $DUCKDB_VERSION on Linux ARM64, built on Ubuntu 24.04. Verify SHA256SUMS, unzip, and LOAD duckice.duckdb_extension by path with duckdb -unsigned." \
+            ./*.gz ./*.zip manifest.json SHA256SUMS
+          verify_dir=$(mktemp -d)
+          gh release download "$GITHUB_REF_NAME" --dir "$verify_dir"
+          cmp SHA256SUMS "$verify_dir/SHA256SUMS"
+          (cd "$verify_dir" && sha256sum --check SHA256SUMS)
+          gh release edit "$GITHUB_REF_NAME" --draft=false

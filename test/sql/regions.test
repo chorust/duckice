@@ -1,0 +1,95 @@
+# T027: read_icechunk_regions spatial correctness against an independent
+# expectation built from the full small grid and DuckDB Spatial's ST_Covers.
+# Every case compares ALL columns with a bidirectional EXCEPT ALL, so missing
+# and surplus records must both be zero. Runs with both extension load orders
+# (the runner loads duckice first; `require spatial` loads Spatial after).
+require duckice
+require spatial
+
+statement ok
+LOAD spatial;
+
+statement ok
+CREATE TABLE grid AS
+SELECT lat, lon FROM (SELECT DISTINCT latitude AS lat FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0, bbox := [-3.0, -2.0, 3.0, 2.0])) a,
+ (SELECT DISTINCT longitude AS lon FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0, bbox := [-3.0, -2.0, 3.0, 2.0])) b;
+
+statement ok
+CREATE TABLE expected AS
+SELECT r.id AS region_id, g.lat AS latitude, g.lon AS longitude, v.value
+FROM (VALUES
+  ('rect',  ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))')),
+  ('ring',  ST_GeomFromText('POLYGON((-2.5 -2.5,2.5 -2.5,2.5 2.5,-2.5 2.5,-2.5 -2.5),(-0.5 -0.5,-0.5 0.5,0.5 0.5,0.5 -0.5,-0.5 -0.5))')),
+  ('hole',  ST_GeomFromText('POLYGON((-2.5 -2.5,2.5 -2.5,2.5 2.5,-2.5 2.5,-2.5 -2.5),(-1.5 -1.5,-1.5 0.5,0.5 0.5,0.5 -1.5,-1.5 -1.5))')),
+  ('concave', ST_GeomFromText('POLYGON((-2.5 -2.5,0.5 -2.5,0.5 0.5,2.5 0.5,2.5 2.5,-2.5 2.5,-2.5 -2.5))')),
+  ('multi', ST_GeomFromText('MULTIPOLYGON(((-2.5 -2.5,-1.5 -2.5,-1.5 -1.5,-2.5 -1.5,-2.5 -2.5)),((1.5 1.5,2.5 1.5,2.5 2.5,1.5 2.5,1.5 1.5)))')),
+  ('overlap_a', ST_GeomFromText('POLYGON((-2.5 -2.5,2.5 -2.5,2.5 2.5,-2.5 2.5,-2.5 -2.5))')),
+  ('overlap_b', ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))')),
+  ('empty_far', ST_GeomFromText('POLYGON((10 10,12 10,12 12,10 12,10 10))'))
+) r(id, geom)
+CROSS JOIN grid g
+LEFT JOIN read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0, bbox := [-3.0, -2.0, 3.0, 2.0]) v
+  ON v.latitude = g.lat AND v.longitude = g.lon
+WHERE ST_Covers(r.geom, ST_Point(g.lon, g.lat));
+
+# All regions at once: full-column bidirectional difference is empty.
+statement ok
+CREATE TABLE actual AS
+SELECT region_id, latitude, longitude, value
+FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0, region_crs := 'grid_lonlat',
+    regions := [
+      struct_pack(id := 'rect', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB),
+      struct_pack(id := 'ring', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-2.5 -2.5,2.5 -2.5,2.5 2.5,-2.5 2.5,-2.5 -2.5),(-0.5 -0.5,-0.5 0.5,0.5 0.5,0.5 -0.5,-0.5 -0.5))'))::BLOB),
+      struct_pack(id := 'hole', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-2.5 -2.5,2.5 -2.5,2.5 2.5,-2.5 2.5,-2.5 -2.5),(-1.5 -1.5,-1.5 0.5,0.5 0.5,0.5 -1.5,-1.5 -1.5))'))::BLOB),
+      struct_pack(id := 'concave', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-2.5 -2.5,0.5 -2.5,0.5 0.5,2.5 0.5,2.5 2.5,-2.5 2.5,-2.5 -2.5))'))::BLOB),
+      struct_pack(id := 'multi', wkb := ST_AsWKB(ST_GeomFromText('MULTIPOLYGON(((-2.5 -2.5,-1.5 -2.5,-1.5 -1.5,-2.5 -1.5,-2.5 -2.5)),((1.5 1.5,2.5 1.5,2.5 2.5,1.5 2.5,1.5 1.5)))'))::BLOB),
+      struct_pack(id := 'overlap_a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-2.5 -2.5,2.5 -2.5,2.5 2.5,-2.5 2.5,-2.5 -2.5))'))::BLOB),
+      struct_pack(id := 'overlap_b', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB),
+      struct_pack(id := 'empty_far', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((10 10,12 10,12 12,10 12,10 10))'))::BLOB)
+    ]);
+
+# Missing records (expected minus actual) and surplus records (actual minus expected).
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual))
+     + (SELECT count(*) FROM (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected))
+----
+0
+
+# Per-region counts and the empty region (expected values are derived from
+# the independent ST_Covers expectation, not from the reader).
+query TI rowsort
+SELECT region_id, count(*) FROM actual GROUP BY 1 ORDER BY 1
+----
+concave	19
+hole	21
+multi	2
+overlap_a	25
+overlap_b	9
+rect	9
+ring	24
+
+# A rectangle and the same-shaped polygon select exactly the same grid points.
+query I
+SELECT count(*) FROM (
+  SELECT DISTINCT latitude, longitude FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0, region_crs := 'grid_lonlat',
+    regions := [struct_pack(id := 'p', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-1.5 -1.5,1.5 -1.5,1.5 1.5,-1.5 1.5,-1.5 -1.5))'))::BLOB)])
+  EXCEPT ALL
+  SELECT DISTINCT latitude, longitude FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0, bbox := [-1.5, -1.5, 1.5, 1.5]))
+----
+0
+
+# Two identical regions double the rows; the second snapshot has one missing cell at (lat 2, lon -3, lead 0), kept as a NULL-valued row.
+query II
+SELECT
+  (SELECT count(*) FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_first}}', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0, region_crs := 'grid_lonlat',
+    regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-2.5 -2.5,2.5 -2.5,2.5 2.5,-2.5 2.5,-2.5 -2.5))'))::BLOB),
+                struct_pack(id := 'b', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-2.5 -2.5,2.5 -2.5,2.5 2.5,-2.5 2.5,-2.5 -2.5))'))::BLOB)])),
+  (SELECT count(*) - count(value) FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_second}}', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0, region_crs := 'grid_lonlat',
+    regions := [struct_pack(id := 'nan', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((-3.5 -2.5,2.5 -2.5,2.5 2.5,-3.5 2.5,-3.5 -2.5))'))::BLOB)]))
+----
+50	1

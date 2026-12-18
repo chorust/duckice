@@ -1,0 +1,241 @@
+# Test-only contract for the host vector copier implemented by T012.
+# duckice_test_host() is registered only by a test build and must be absent from release builds.
+# It returns exactly 4,103 rows with row_id 0..4102 in ascending row_id order.
+# Its exact schema is:
+#   row_id BIGINT,
+#   event_time TIMESTAMPTZ,
+#   numbers DOUBLE[],
+#   nested STRUCT(label VARCHAR, numeric_values DOUBLE[], payload BLOB),
+#   wkb BLOB,
+#   long_text VARCHAR,
+#   labels VARCHAR[]
+#
+# Producer values are deterministic. event_time is 2025-01-01 00:00:00+00 plus row_id
+# seconds, except row_id 2047 where it is NULL. Ordinary rows use numbers
+# [row_id::DOUBLE, row_id::DOUBLE + 0.5], nested {label: 'nested row <id>',
+# numeric_values: [row_id::DOUBLE], payload: WKB Point(-3.5, 8.25)}, wkb as WKB
+# Point(0, 0), long_text 'row <id> variable text', and labels
+# ['row-<id>', 'tail-<id>'].
+#
+# Sentinel overrides, stated as row_id: event_time; numbers; nested; wkb;
+# long_text; labels:
+#   0: base timestamp; [1.25, NULL, 3.5];
+#      {label: 'nested zero row', numeric_values: [10.0, NULL, 20.0],
+#       payload: 01010000000000000000000CC00000000000002040};
+#      0101000000000000000000F03F0000000000000040 (WKB Point(1, 2));
+#      'sentinel zero text'; ['zero first', NULL, ''].
+#   2047: NULL; NULL; NULL; 010100000000000000000008400000000000001040
+#      (WKB Point(3, 4)); ''; [].
+#   2048: 2025-01-01 00:34:08+00; [];
+#      {label: 'nested boundary 2048', numeric_values: [],
+#       payload: 01010000000000000000000CC00000000000002040};
+#      010100000000000000000014400000000000001840 (WKB Point(5, 6));
+#      5,000 'L' characters; NULL.
+#   4095: 2025-01-01 01:08:15+00; [4095.25, NULL];
+#      {label: 'nested boundary 4095', numeric_values: [4095.25, NULL],
+#       payload: 01010000000000000000000CC00000000000002040};
+#      01010000000000000000001C400000000000002040 (WKB Point(7, 8));
+#      'sentinel 4095 ' plus 3,000 'P' characters;
+#      2,050 VARCHAR elements: 1 is 'item-0', 2 is NULL, 3 is the empty
+#      string, and positions 4..2050 are 'item-3' through 'item-2049'.
+#   4096: 2025-01-01 01:08:16+00; [4096.25];
+#      {label: 'nested boundary 4096', numeric_values: [4096.25],
+#       payload: 01010000000000000000000CC00000000000002040};
+#      010100000000000000000022400000000000002440 (WKB Point(9, 10));
+#      'sentinel 4096 ' plus 8,193 'Z' characters;
+#      ['after 4096 first', 'after 4096 second'].
+#
+# WKB hex is standard little-endian 2D Point WKB. At row_id 2047 several
+# top-level values are NULL; row_id 2048 uses empty DOUBLE[] and NULL VARCHAR[].
+# The long VARCHAR values and 2,050-element VARCHAR[] at row_id 4095 exercise
+# variable-sized storage and list offsets over the 2048-row vector boundaries.
+
+query II
+WITH scan_rows AS (
+    SELECT row_number() OVER () - 1 AS scan_index, row_id
+    FROM duckice_test_host()
+)
+SELECT scan_index, row_id
+FROM scan_rows
+WHERE scan_index IN (0, 2047, 2048, 4095, 4096)
+ORDER BY scan_index
+----
+0	0
+2047	2047
+2048	2048
+4095	4095
+4096	4096
+
+query I
+SELECT count(*) FROM duckice_test_host()
+----
+4103
+
+query T
+WITH schema_columns AS (
+    SELECT row_number() OVER () AS ordinal, column_name, column_type
+    FROM (DESCRIBE SELECT * FROM duckice_test_host())
+)
+SELECT string_agg(column_name || ':' || column_type, '|' ORDER BY ordinal)
+FROM schema_columns
+----
+row_id:BIGINT|event_time:TIMESTAMP WITH TIME ZONE|numbers:DOUBLE[]|nested:STRUCT("label" VARCHAR, numeric_values DOUBLE[], payload BLOB)|wkb:BLOB|long_text:VARCHAR|labels:VARCHAR[]
+
+query IIIIIIIIII
+SELECT
+    CASE WHEN typeof(row_id) = 'BIGINT' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(event_time) = 'TIMESTAMP WITH TIME ZONE' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(numbers) = 'DOUBLE[]' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(nested) = 'STRUCT("label" VARCHAR, numeric_values DOUBLE[], payload BLOB)' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(nested.label) = 'VARCHAR' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(nested.numeric_values) = 'DOUBLE[]' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(nested.payload) = 'BLOB' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(wkb) = 'BLOB' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(long_text) = 'VARCHAR' THEN 1 ELSE 0 END,
+    CASE WHEN typeof(labels) = 'VARCHAR[]' THEN 1 ELSE 0 END
+FROM duckice_test_host()
+WHERE row_id = 0
+----
+1	1	1	1	1	1	1	1	1	1
+
+# Epoch microseconds make these TIMESTAMPTZ sentinels independent of session timezone.
+query III
+SELECT row_id, CAST(event_time IS NULL AS INTEGER), coalesce(epoch_us(event_time), -1)
+FROM duckice_test_host()
+WHERE row_id IN (0, 2047, 2048, 4095, 4096)
+ORDER BY row_id
+----
+0	0	1735689600000000
+2047	1	-1
+2048	0	1735691648000000
+4095	0	1735693695000000
+4096	0	1735693696000000
+
+# These values distinguish a NULL list, an empty list, and a list with a NULL child.
+query IIT
+SELECT row_id, CAST(numbers IS NULL AS INTEGER), CAST(numbers AS VARCHAR)
+FROM duckice_test_host()
+WHERE row_id IN (0, 2047, 2048, 4095, 4096)
+ORDER BY row_id
+----
+0	0	[1.25, NULL, 3.5]
+2047	1	NULL
+2048	0	[]
+4095	0	[4095.25, NULL]
+4096	0	[4096.25]
+
+# The nested STRUCT itself is NULL at 2047; its list field separately covers NULL, empty, and NULL child values.
+query III
+SELECT row_id, CAST(nested IS NULL AS INTEGER), coalesce(length(nested.numeric_values), -1)
+FROM duckice_test_host()
+WHERE row_id IN (0, 2047, 2048, 4095, 4096)
+ORDER BY row_id
+----
+0	0	3
+2047	1	-1
+2048	0	0
+4095	0	2
+4096	0	1
+
+query ITT
+SELECT row_id, nested.label, CAST(nested.numeric_values AS VARCHAR)
+FROM duckice_test_host()
+WHERE row_id IN (0, 2047, 2048, 4095, 4096)
+ORDER BY row_id
+----
+0	nested zero row	[10.0, NULL, 20.0]
+2047	NULL	NULL
+2048	nested boundary 2048	[]
+4095	nested boundary 4095	[4095.25, NULL]
+4096	nested boundary 4096	[4096.25]
+
+# hex() compares every byte, including embedded zero bytes, in both BLOB columns.
+query IT
+SELECT row_id, hex(wkb)
+FROM duckice_test_host()
+WHERE row_id IN (0, 2047, 2048, 4095, 4096)
+ORDER BY row_id
+----
+0	0101000000000000000000F03F0000000000000040
+2047	010100000000000000000008400000000000001040
+2048	010100000000000000000014400000000000001840
+4095	01010000000000000000001C400000000000002040
+4096	010100000000000000000022400000000000002440
+
+query IT
+SELECT row_id, hex(nested.payload)
+FROM duckice_test_host()
+WHERE row_id = 0
+----
+0	01010000000000000000000CC00000000000002040
+
+# Length and equality check the full long strings without embedding thousands of expected characters.
+query III
+SELECT row_id, length(long_text), CASE
+    WHEN row_id = 0 THEN CAST(long_text = 'sentinel zero text' AS INTEGER)
+    WHEN row_id = 2047 THEN CAST(long_text = '' AS INTEGER)
+    WHEN row_id = 2048 THEN CAST(long_text = repeat('L', 5000) AS INTEGER)
+    WHEN row_id = 4095 THEN CAST(long_text = concat('sentinel 4095 ', repeat('P', 3000)) AS INTEGER)
+    WHEN row_id = 4096 THEN CAST(long_text = concat('sentinel 4096 ', repeat('Z', 8193)) AS INTEGER)
+END
+FROM duckice_test_host()
+WHERE row_id IN (0, 2047, 2048, 4095, 4096)
+ORDER BY row_id
+----
+0	18	1
+2047	0	1
+2048	5000	1
+4095	3014	1
+4096	8207	1
+
+query ITT
+SELECT row_id,
+    CASE WHEN row_id = 0 THEN long_text ELSE left(long_text, 13) END,
+    right(long_text, 9)
+FROM duckice_test_host()
+WHERE row_id IN (0, 2048, 4095, 4096)
+ORDER BY row_id
+----
+0	sentinel zero text	zero text
+2048	LLLLLLLLLLLLL	LLLLLLLLL
+4095	sentinel 4095	PPPPPPPPP
+4096	sentinel 4096	ZZZZZZZZZ
+
+# Ordered boundary rows expose the NULL/empty distinction and verify list-offset rebasing at both vector edges.
+query IIITT
+SELECT row_id,
+    CAST(labels IS NULL AS INTEGER),
+    coalesce(length(labels), -1),
+    CASE
+        WHEN labels IS NULL THEN '<NULL LIST>'
+        WHEN length(labels) = 0 THEN '<EMPTY LIST>'
+        WHEN labels[1] IS NULL THEN '<NULL CHILD>'
+        ELSE labels[1]
+    END,
+    CASE
+        WHEN labels IS NULL THEN '<NULL LIST>'
+        WHEN length(labels) = 0 THEN '<EMPTY LIST>'
+        WHEN list_extract(labels, length(labels)) IS NULL THEN '<NULL CHILD>'
+        WHEN list_extract(labels, length(labels)) = '' THEN '<EMPTY STRING>'
+        ELSE list_extract(labels, length(labels))
+    END
+FROM duckice_test_host()
+WHERE row_id IN (0, 2047, 2048, 4095, 4096)
+ORDER BY row_id
+----
+0	0	3	zero first	<EMPTY STRING>
+2047	0	0	<EMPTY LIST>	<EMPTY LIST>
+2048	1	-1	<NULL LIST>	<NULL LIST>
+4095	0	2050	item-0	item-2049
+4096	0	2	after 4096 first	after 4096 second
+
+# The long list checks child values on either side of a multi-vector-sized variable-length region.
+query IITTTTTT
+SELECT row_id, length(labels), labels[1],
+    CASE WHEN labels[2] IS NULL THEN '<NULL CHILD>' ELSE labels[2] END,
+    CASE WHEN labels[3] = '' THEN '<EMPTY STRING>' ELSE labels[3] END,
+    labels[2048], labels[2049], labels[2050]
+FROM duckice_test_host()
+WHERE row_id = 4095
+----
+4095	2050	item-0	<NULL CHILD>	<EMPTY STRING>	item-2047	item-2048	item-2049

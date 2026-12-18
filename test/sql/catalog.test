@@ -1,0 +1,256 @@
+# T038: SQL contract for the metadata table functions.
+# The runner substitutes only these loopback URLs from T037 and trusts them
+# through ICECHUNK_TLS_CA_FILE=test/fixtures/certs/ca.pem. No public endpoint is used.
+#
+# T037 fixture data contract:
+# - catalog_a_url contains direct Collection IDs candidate, unsupported,
+#   ambiguous-assets, duplicate-id (two different documents), and
+#   no-variable-description. Its root repeats candidate's child href. The
+#   candidate has one repository URL repeated under two arbitrary asset keys,
+#   cube:variables temperature_2m (K) and wind_speed_10m (no unit), both with
+#   dimensions init_time, lead_time, latitude, longitude. unsupported has no
+#   qualifying Icechunk asset but declares temperature_2m. ambiguous-assets has
+#   two different qualifying repository URLs and declares temperature_2m.
+#   no-variable-description has a unique qualifying asset, no cube:variables,
+#   and omits title, license, grid_hint, and time_axes.
+# - catalog_b_url also contains candidate, with temperature_2m units degC, so
+#   the same collection ID can be checked against each explicit catalog.
+# - catalog_partial_failure_url contains the candidate Collection and one
+#   inaccessible direct child whose href query contains t038-secret. The
+#   candidate metadata matches catalog_a_url.
+# - catalog_root_failure_url fails while loading the root document.
+#
+# Source-conflict rows in the failure matrix concern the read functions. These
+# two discovery functions instead require their documented catalog arguments.
+
+require duckice
+
+# DESCRIBE returns the fixed catalog schema without reading the fixture URL.
+query TT rowsort
+SELECT column_name, column_type
+FROM (DESCRIBE SELECT * FROM icechunk_catalog('{{catalog_a_url}}'))
+----
+catalog_url VARCHAR
+collection_id VARCHAR
+version VARCHAR
+title VARCHAR
+repo_uri VARCHAR
+license VARCHAR
+grid_hint VARCHAR
+time_axes VARCHAR[]
+status VARCHAR
+reason VARCHAR
+
+query TT rowsort
+SELECT column_name, column_type
+FROM (DESCRIBE SELECT * FROM icechunk_variables(
+    'candidate', catalog_url := '{{catalog_a_url}}'))
+----
+variable VARCHAR
+dimensions VARCHAR[]
+units VARCHAR
+status VARCHAR
+reason VARCHAR
+
+# Required arguments and explicit NULL values fail during binding.
+statement error [(?i)(icechunk_catalog|catalog_url|argument|parameter)]
+SELECT * FROM icechunk_catalog()
+
+statement error [(?i)(catalog_url|null|argument|parameter)]
+SELECT * FROM icechunk_catalog(NULL)
+
+statement error [(?i)(icechunk_variables|collection_id|catalog_url|argument|parameter)]
+SELECT * FROM icechunk_variables()
+
+statement error [(?i)(catalog_url|argument|parameter)]
+SELECT * FROM icechunk_variables('candidate')
+
+statement error [(?i)(catalog_url|null|source|parameter)]
+SELECT * FROM icechunk_variables('candidate', catalog_url := NULL)
+
+statement error [(?i)(collection_id|null|source|parameter)]
+SELECT * FROM icechunk_variables(NULL, catalog_url := '{{catalog_a_url}}')
+
+# Catalog rows expose each status and keep absent repositories/descriptions NULL.
+query TT rowsort
+SELECT collection_id, status
+FROM icechunk_catalog('{{catalog_a_url}}')
+WHERE collection_id IN ('candidate', 'unsupported', 'ambiguous-assets', 'duplicate-id')
+----
+ambiguous-assets unknown
+candidate candidate
+duplicate-id unknown
+duplicate-id unknown
+unsupported unsupported
+
+query IIII
+SELECT
+    count(*) FILTER (WHERE collection_id = 'unsupported'
+                     AND status = 'unsupported' AND repo_uri IS NULL
+                     AND reason IS NOT NULL),
+    count(*) FILTER (WHERE collection_id = 'ambiguous-assets'
+                     AND status = 'unknown' AND repo_uri IS NULL
+                     AND reason IS NOT NULL),
+    count(*) FILTER (WHERE collection_id = 'duplicate-id'
+                     AND status = 'unknown' AND repo_uri IS NULL
+                     AND reason IS NOT NULL),
+    count(*) FILTER (WHERE collection_id = 'candidate'
+                     AND status = 'candidate' AND repo_uri IS NOT NULL)
+FROM icechunk_catalog('{{catalog_a_url}}')
+----
+1 1 2 1
+
+# Repeated identical child and repository URLs are deduplicated.
+query I
+SELECT count(*)
+FROM icechunk_catalog('{{catalog_a_url}}')
+WHERE collection_id = 'candidate'
+----
+1
+
+# Different documents with one ID remain separate unknown rows.
+query III
+SELECT count(*),
+       count(*) FILTER (WHERE status = 'unknown'),
+       count(*) FILTER (WHERE repo_uri IS NULL)
+FROM icechunk_catalog('{{catalog_a_url}}')
+WHERE collection_id = 'duplicate-id'
+----
+2 2 2
+
+# Unavailable descriptive fields stay NULL; known asset information is retained.
+query IIII
+SELECT
+    count(*) FILTER (WHERE repo_uri IS NOT NULL),
+    count(*) FILTER (WHERE title IS NULL),
+    count(*) FILTER (WHERE license IS NULL),
+    count(*) FILTER (WHERE grid_hint IS NULL AND time_axes IS NULL
+                     AND reason IS NOT NULL)
+FROM icechunk_catalog('{{catalog_a_url}}')
+WHERE collection_id = 'no-variable-description'
+----
+1 1 1 1
+
+# Variables preserve dimensions and unit strings; a missing unit is SQL NULL.
+query TTTT rowsort
+SELECT variable, array_to_string(dimensions, ','),
+       coalesce(units, '<NULL>'), status
+FROM icechunk_variables('candidate', catalog_url := '{{catalog_a_url}}')
+----
+temperature_2m init_time,lead_time,latitude,longitude K candidate
+wind_speed_10m init_time,lead_time,latitude,longitude <NULL> candidate
+
+query TTT rowsort
+SELECT variable, coalesce(units, '<NULL>'), status
+FROM icechunk_variables('candidate', catalog_url := '{{catalog_b_url}}')
+WHERE variable = 'temperature_2m'
+----
+temperature_2m degC candidate
+
+# A declared variable inherits the unsupported state and reason from its Collection.
+query II
+SELECT count(*) FILTER (WHERE status = 'unsupported'),
+       count(*) FILTER (WHERE reason IS NOT NULL)
+FROM icechunk_variables('unsupported', catalog_url := '{{catalog_a_url}}')
+WHERE variable = 'temperature_2m'
+----
+1 1
+
+# Ambiguous assets retain declared variables with unknown status and a reason.
+query II
+SELECT count(*) FILTER (WHERE status = 'unknown'),
+       count(*) FILTER (WHERE reason IS NOT NULL)
+FROM icechunk_variables('ambiguous-assets', catalog_url := '{{catalog_a_url}}')
+WHERE variable = 'temperature_2m'
+----
+1 1
+
+# Missing cube:variables produces exactly one unknown row with a NULL variable.
+query TTI
+SELECT coalesce(variable, '<NULL>'), status,
+       CASE WHEN reason IS NULL THEN 0 ELSE 1 END
+FROM icechunk_variables('no-variable-description',
+                        catalog_url := '{{catalog_a_url}}')
+----
+<NULL> unknown 1
+
+# Complete catalogs list normally when an ID is absent; variables report catalog error.
+query I
+SELECT count(*)
+FROM icechunk_catalog('{{catalog_a_url}}')
+WHERE collection_id = 'not-in-catalog'
+----
+0
+
+statement error [(?i)catalog]
+SELECT * FROM icechunk_variables('not-in-catalog', catalog_url := '{{catalog_a_url}}')
+
+# Duplicate IDs cannot select a Collection for variables (the failure matrix
+# keeps ambiguous *assets* listable above, so only duplicate ids fail here).
+statement error [(?i)catalog]
+SELECT * FROM icechunk_variables('duplicate-id', catalog_url := '{{catalog_a_url}}')
+
+# Root failures terminate both discovery scans with the contracted root category.
+statement error [(?i)(transport|catalog)]
+SELECT * FROM icechunk_catalog('{{catalog_root_failure_url}}')
+
+statement error [(?i)(transport|catalog)]
+SELECT * FROM icechunk_variables('candidate',
+                                 catalog_url := '{{catalog_root_failure_url}}')
+
+# A bad child becomes an unknown catalog row without discarding successful siblings.
+query II
+SELECT
+    count(*) FILTER (WHERE collection_id = 'candidate' AND status = 'candidate'),
+    count(*) FILTER (WHERE collection_id IS NULL AND status = 'unknown'
+                     AND reason IS NOT NULL
+                     AND strpos(reason, 't038-secret') = 0)
+FROM icechunk_catalog('{{catalog_partial_failure_url}}')
+----
+1 1
+
+# A unique Collection remains queryable when a sibling child failed.
+query II
+SELECT
+    count(*) FILTER (WHERE variable = 'temperature_2m' AND status = 'candidate'),
+    count(*) FILTER (WHERE variable = 'wind_speed_10m' AND units IS NULL)
+FROM icechunk_variables('candidate',
+                        catalog_url := '{{catalog_partial_failure_url}}')
+----
+1 1
+
+# Missing IDs in a partial catalog fail instead of pretending the catalog was complete.
+statement error [(?i)(catalog.*incomplete|incomplete.*catalog)]
+SELECT * FROM icechunk_variables('not-in-catalog',
+                                 catalog_url := '{{catalog_partial_failure_url}}')
+
+# Permission failures must not prevent later statements from using the connection.
+statement ok
+PREPARE catalog_permission_recheck AS
+    SELECT * FROM icechunk_catalog('{{catalog_a_url}}')
+
+statement ok
+PREPARE variables_permission_recheck AS
+    SELECT * FROM icechunk_variables('candidate',
+                                     catalog_url := '{{catalog_a_url}}')
+
+statement ok
+SET enable_external_access = false
+
+statement error [(?i)(access|cancelled)]
+EXECUTE catalog_permission_recheck
+
+statement error [(?i)(access|cancelled)]
+EXECUTE variables_permission_recheck
+
+statement error [(?i)(access|cancelled)]
+DESCRIBE SELECT * FROM icechunk_catalog('{{catalog_a_url}}')
+
+statement error [(?i)(access|cancelled)]
+SELECT * FROM icechunk_variables('candidate',
+                                 catalog_url := '{{catalog_a_url}}')
+
+query I
+SELECT 1
+----
+1

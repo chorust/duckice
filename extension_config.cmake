@@ -1,0 +1,5 @@
+duckdb_extension_load(duckice
+  DONT_LINK
+  SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}"
+  INCLUDE_DIR "${CMAKE_CURRENT_LIST_DIR}/src/include"
+  EXTENSION_VERSION "0.0.0")

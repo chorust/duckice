@@ -1,0 +1,137 @@
+// DuckIce host layer: shared declarations for the C++ side of C ABI v1.
+//
+// Everything here lives inside the loadable extension. Nothing is exported
+// except the DuckDB extension entry point that registers the table functions.
+
+#ifndef DUCKICE_SCAN_HPP
+#define DUCKICE_SCAN_HPP
+
+#include "duckice_ffi.h"
+
+#include "duckdb/function/function.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/types/vector.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+
+#include <memory>
+#include <vector>
+
+namespace duckice {
+
+//===----------------------------------------------------------------------===//
+// Rust ABI wrappers
+//===----------------------------------------------------------------------===//
+
+// Map an ABI error code onto the DuckDB exception the SQL contract specifies.
+duckdb::ExceptionType ErrorToExceptionType(uint32_t code);
+duckdb::Exception ErrorToException(uint32_t code, const std::string &message);
+
+// Copy the redacted message out of an Error record; Rust keeps ownership.
+std::string ErrorText(DuckIceError *error);
+
+inline uint32_t AbiNext(DuckIceScan *scan, uint32_t wait_ms, const DuckIceBatch **out, DuckIceError **err) {
+	return duckice_next(scan, wait_ms, out, err);
+}
+inline void AbiReleaseBatch(DuckIceScan *scan, const DuckIceBatch *batch) {
+	duckice_release_batch(scan, batch);
+}
+inline void AbiCancel(DuckIceScan *scan) {
+	duckice_cancel(scan);
+}
+inline void AbiClose(DuckIceScan *scan) {
+	duckice_close(scan);
+}
+inline void AbiFreeError(DuckIceError *error) {
+	duckice_free_error(error);
+}
+
+// One Rust runtime per DuckDB DatabaseInstance. The handle is attached to the
+// database so every connection in the instance shares the bounded runtime.
+class RuntimeHandle {
+public:
+	static RuntimeHandle &Get(duckdb::ClientContext &context);
+	DuckIceRuntime *Abi() const;
+	// Copies `request` and starts a scan; throws the mapped exception on a
+	// synchronous failure.
+	DuckIceScan *Start(const DuckIceRequest &request);
+	void Shutdown();
+
+private:
+	RuntimeHandle();
+	~RuntimeHandle();
+	DuckIceRuntime *runtime = nullptr;
+};
+
+// Owned copy of an ABI request. Bind data holds this; nothing points into
+// DuckDB Value memory once bind returns.
+class BoundRequest {
+public:
+	BoundRequest();
+	explicit BoundRequest(const DuckIceRequest &request);
+	BoundRequest(const BoundRequest &) = delete;
+	BoundRequest &operator=(const BoundRequest &) = delete;
+	BoundRequest(BoundRequest &&other) noexcept;
+	BoundRequest &operator=(BoundRequest &&other) noexcept;
+	~BoundRequest();
+
+	std::unique_ptr<BoundRequest> Copy() const;
+	bool Equals(const BoundRequest &other) const;
+	const DuckIceRequest &Abi() const { return request; }
+	DuckIceRequest &Mutate() { return request; }
+	void RebindPointers();
+
+	// Owned byte storage for every variable-length field, in ABI field order.
+	std::string source;
+	std::string catalog_url;
+	std::string snapshot_id;
+	std::string variable;
+	std::vector<std::pair<std::string, std::string>> regions; // id, wkb
+
+private:
+	DuckIceRequest request;
+	std::vector<DuckIceRegion> region_records;
+};
+
+struct ScanBindData : public duckdb::TableFunctionData {
+	std::unique_ptr<BoundRequest> request;
+	std::string description;
+
+	ScanBindData(std::unique_ptr<BoundRequest> request_p, const std::string &description_p);
+	duckdb::unique_ptr<duckdb::FunctionData> Copy() const override;
+	bool Equals(const duckdb::FunctionData &other) const override;
+	bool SupportStatementCache() const override;
+};
+
+struct ScanGlobalState : public duckdb::GlobalTableFunctionState {
+	DuckIceScan *scan = nullptr;
+	const DuckIceBatch *batch = nullptr;
+	idx_t cursor = 0;
+	bool finished = false;
+
+	ScanGlobalState(duckdb::ClientContext &context, const ScanBindData &bind);
+	~ScanGlobalState() override;
+	void ReleaseBatch();
+	void Fail(uint32_t status, DuckIceError *error);
+};
+
+struct ScanLocalState : public duckdb::LocalTableFunctionState {
+};
+
+void RequireExternalAccess(duckdb::ClientContext &context);
+bool IsInterrupted(duckdb::ClientContext &context);
+
+// Copies rows [start, start + count) of `batch` into `output` (DuckDB-owned
+// memory). Throws InternalException on malformed batch structures.
+void CopyBatchSegment(const DuckIceBatch &batch, duckdb::DataChunk &output, duckdb::idx_t start,
+                      duckdb::idx_t count);
+
+// `bind` fills return_types/names and returns a ScanBindData. The shared shell
+// supplies init_global/init_local/scan and the per-execution permission check.
+duckdb::TableFunction MakeScanFunction(const std::string &name, const duckdb::vector<duckdb::LogicalType> &arguments,
+                                       duckdb::table_function_bind_t bind);
+
+} // namespace duckice
+
+#endif // DUCKICE_SCAN_HPP
