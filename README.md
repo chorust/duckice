@@ -14,7 +14,7 @@ Download the ZIP and `SHA256SUMS` for your DuckDB version and platform from [Git
 
 ```sh
 sha256sum --ignore-missing --check SHA256SUMS
-unzip duckice-v0.1.0-duckdb-v1.5.5-linux_arm64.zip
+unzip duckice-v0.1.1-duckdb-v1.5.5-linux_arm64.zip
 duckdb -unsigned -c "LOAD './duckice.duckdb_extension';"
 ```
 

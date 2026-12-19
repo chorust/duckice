@@ -101,6 +101,7 @@ jobs:
           mkdir -p dist
           cp build/release/duckice.duckdb_extension dist/
           cp "$(command -v duckdb)" dist/duckdb
+          cp "$RUNNER_TEMP/duckdb-cli/spatial.duckdb_extension" dist/
           sha256sum dist/duckice.duckdb_extension | cut -d ' ' -f 1 > dist/extension.sha256
 
       - uses: actions/upload-artifact@v4
@@ -144,6 +145,8 @@ jobs:
             duckdb==1.5.5 numpy==2.5.2 zarr==3.4.2 icechunk==2.4.2
           chmod +x build/release/duckdb
           printf '%s  %s\n' "$(< build/release/extension.sha256)" build/release/duckice.duckdb_extension | sha256sum -c
+          build/release/duckdb -no-init -batch -bail -c \
+            "INSTALL '$PWD/build/release/spatial.duckdb_extension'; LOAD spatial;"
           mkdir -p artifacts
           make test-online PYTHON="$RUNNER_TEMP/duckice-python/bin/python" DUCKDB="$PWD/build/release/duckdb" \
             2>&1 | tee artifacts/online.log
