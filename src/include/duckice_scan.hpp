@@ -20,6 +20,20 @@
 
 namespace duckice {
 
+#ifdef DUCKICE_DUCKDB_V2
+using ColumnNames = duckdb::vector<duckdb::Identifier>;
+#else
+using ColumnNames = duckdb::vector<std::string>;
+#endif
+
+inline void SetOutputCardinality(duckdb::DataChunk &output, duckdb::idx_t count) {
+#ifdef DUCKICE_DUCKDB_V2
+	output.SetChildCardinality(count);
+#else
+	output.SetCardinality(count);
+#endif
+}
+
 //===----------------------------------------------------------------------===//
 // Rust ABI wrappers
 //===----------------------------------------------------------------------===//
@@ -129,7 +143,7 @@ void CopyBatchSegment(const DuckIceBatch &batch, duckdb::DataChunk &output, duck
 
 // `bind` fills return_types/names and returns a ScanBindData. The shared shell
 // supplies init_global/init_local/scan and the per-execution permission check.
-duckdb::TableFunction MakeScanFunction(const std::string &name, const duckdb::vector<duckdb::LogicalType> &arguments,
+duckdb::TableFunction MakeScanFunction(const char *name, const duckdb::vector<duckdb::LogicalType> &arguments,
                                        duckdb::table_function_bind_t bind);
 
 } // namespace duckice

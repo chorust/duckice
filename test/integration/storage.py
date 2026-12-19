@@ -115,7 +115,7 @@ def main() -> int:
             "SELECT count(*) FROM read_icechunk_regions("
             f"'{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
             "init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours := 4, region_crs := 'grid_lonlat', "
-            f"regions := list_transform(range(20), i -> struct_pack(id := i::VARCHAR || repeat('x', 10000), wkb := from_hex('{box.hex()}'))))"
+            f"regions := list_transform(range(20), lambda i: struct_pack(id := i::VARCHAR || repeat('x', 10000), wkb := from_hex('{box.hex()}'))))"
         )
         server.reset_logs()
         try:

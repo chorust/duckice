@@ -1,0 +1,30 @@
+[
+  {
+    "version": "v1.5.4",
+    "source_commit": "08e34c447bae34eaee3723cac61f2878b6bdf787",
+    "cli_asset": "duckdb_cli-linux-arm64.zip",
+    "cli_archive_sha256": "377f03fb9f17ab5a78f28f829cbfcb5333da8ab3c2d0788f27694f81df77ed29",
+    "spatial_archive_sha256": "38eca92a690de960e64c749f1d8e5e0cd3d8a3f1c4af647d8d0fc66cb7c4c565"
+  },
+  {
+    "version": "v1.5.5",
+    "source_commit": "d8cdaa33fda8df955cc76ef58a280f68f4cd43fa",
+    "cli_asset": "duckdb_cli-linux-arm64.zip",
+    "cli_archive_sha256": "02163197027a42149147364d31fa67cac82108517a4be43304a1cc226eaef07a",
+    "spatial_archive_sha256": "ccf86767b4f28471963e0950cb6a9d9bf2e38f6f9a476de32f5b59ffdacfc239"
+  },
+  {
+    "version": "v1.5.6",
+    "source_commit": "069cc9f9b5be802405797faecc284961b07c70ef",
+    "cli_asset": "duckdb_cli-linux-arm64.zip",
+    "cli_archive_sha256": "c544e92c9b7c31fc53c2139802cabd8e2d1b2b3e3f933117f31611239c1402db",
+    "spatial_archive_sha256": "f9a39f333d23571f82ae17b87c65ceeebd06a52629c6535eb2072669012a70c7"
+  },
+  {
+    "version": "v2.0.0",
+    "source_commit": "d54cbbe3df17e8e5ce68312f483b4155836112aa",
+    "cli_asset": "duckdb-cli-linux-arm64.tar.gz",
+    "cli_archive_sha256": "859e1875d2a9515fbb4bf8871061437a14af82320da68c753f094c4b776348fe",
+    "spatial_archive_sha256": "f0bf8e87876af932f529ce0c57015e3ee39954de9c9eb5bc05f5eb9c212f4744"
+  }
+]

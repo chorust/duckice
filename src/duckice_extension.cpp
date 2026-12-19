@@ -279,7 +279,7 @@ SharedReadParams ParseSharedReadParams(const char *fn_name, const duckdb::TableF
 	return out;
 }
 
-void AppendBaseReadSchema(duckdb::vector<duckdb::LogicalType> &return_types, duckdb::vector<std::string> &names) {
+void AppendBaseReadSchema(duckdb::vector<duckdb::LogicalType> &return_types, ColumnNames &names) {
 	return_types = {duckdb::LogicalType::VARCHAR,      duckdb::LogicalType::VARCHAR,
 	                duckdb::LogicalType::VARCHAR,      duckdb::LogicalType::VARCHAR,
 	                duckdb::LogicalType::TIMESTAMP_TZ, duckdb::LogicalType::BIGINT,
@@ -300,7 +300,7 @@ void AppendBaseReadSchema(duckdb::vector<duckdb::LogicalType> &return_types, duc
 static duckdb::unique_ptr<duckdb::FunctionData> ReadBind(duckdb::ClientContext &context,
                                                          duckdb::TableFunctionBindInput &input,
                                                          duckdb::vector<duckdb::LogicalType> &return_types,
-                                                         duckdb::vector<std::string> &names) {
+                                                         ColumnNames &names) {
 	DuckIceRequest request;
 	std::memset(&request, 0, sizeof(request));
 	request.abi = DUCKICE_ABI_VERSION;
@@ -358,7 +358,7 @@ static duckdb::unique_ptr<duckdb::FunctionData> ReadBind(duckdb::ClientContext &
 static duckdb::unique_ptr<duckdb::FunctionData> RegionsBind(duckdb::ClientContext &context,
                                                             duckdb::TableFunctionBindInput &input,
                                                             duckdb::vector<duckdb::LogicalType> &return_types,
-                                                            duckdb::vector<std::string> &names) {
+                                                            ColumnNames &names) {
 	DuckIceRequest request;
 	std::memset(&request, 0, sizeof(request));
 	request.abi = DUCKICE_ABI_VERSION;
@@ -501,7 +501,7 @@ static duckdb::unique_ptr<duckdb::FunctionData> RegionsBind(duckdb::ClientContex
 static duckdb::unique_ptr<duckdb::FunctionData> CatalogBind(duckdb::ClientContext &context,
                                                             duckdb::TableFunctionBindInput &input,
                                                             duckdb::vector<duckdb::LogicalType> &return_types,
-                                                            duckdb::vector<std::string> &names) {
+                                                            ColumnNames &names) {
 	if (input.inputs.size() != 1 || input.inputs[0].type() != duckdb::LogicalType::VARCHAR ||
 	    input.inputs[0].IsNull()) {
 		throw duckdb::BinderException("icechunk_catalog requires exactly one VARCHAR catalog_url");
@@ -529,7 +529,7 @@ static duckdb::unique_ptr<duckdb::FunctionData> CatalogBind(duckdb::ClientContex
 static duckdb::unique_ptr<duckdb::FunctionData> VariablesBind(duckdb::ClientContext &context,
                                                               duckdb::TableFunctionBindInput &input,
                                                               duckdb::vector<duckdb::LogicalType> &return_types,
-                                                              duckdb::vector<std::string> &names) {
+                                                              ColumnNames &names) {
 	if (input.inputs.size() != 1 || input.inputs[0].type() != duckdb::LogicalType::VARCHAR ||
 	    input.inputs[0].IsNull()) {
 		throw duckdb::BinderException("icechunk_variables requires exactly one VARCHAR collection_id");
@@ -558,36 +558,54 @@ static duckdb::unique_ptr<duckdb::FunctionData> VariablesBind(duckdb::ClientCont
 	return duckdb::make_uniq<ScanBindData>(std::move(bound), "icechunk_variables");
 }
 
+using ReadOptions = duckdb::vector<std::pair<const char *, duckdb::LogicalType>>;
+
+static void DeclareReadOptions(duckdb::TableFunction &function, const ReadOptions &options) {
+#ifdef DUCKICE_DUCKDB_V2
+	// Typed kwargs pass only supplied options to the bind callback. It must
+	// distinguish omitted values from explicit SQL NULLs.
+	function.GetSignature().WithTypedKwargs("options", [&](duckdb::TypedKwargs &kwargs) {
+		for (const auto &[name, type] : options) {
+			kwargs.Add(name, type);
+		}
+	});
+#else
+	for (const auto &[name, type] : options) {
+		function.named_parameters[name] = type;
+	}
+#endif
+}
+
 static void RegisterReadFunctions(duckdb::ExtensionLoader &loader) {
-	duckdb::TableFunction catalog_fn = MakeScanFunction("icechunk_catalog", {duckdb::LogicalType::VARCHAR}, CatalogBind);
-	loader.RegisterFunction(catalog_fn);
-	duckdb::TableFunction variables_fn = MakeScanFunction("icechunk_variables", {duckdb::LogicalType::VARCHAR}, VariablesBind);
-	variables_fn.named_parameters["catalog_url"] = duckdb::LogicalType::VARCHAR;
-	loader.RegisterFunction(variables_fn);
-	duckdb::TableFunction read = MakeScanFunction("read_icechunk", {duckdb::LogicalType::VARCHAR}, ReadBind);
-	read.named_parameters["catalog_url"] = duckdb::LogicalType::VARCHAR;
-	read.named_parameters["snapshot_id"] = duckdb::LogicalType::VARCHAR;
-	read.named_parameters["variable"] = duckdb::LogicalType::VARCHAR;
-	read.named_parameters["init_time"] = duckdb::LogicalType::TIMESTAMP_TZ;
-	read.named_parameters["min_lead_hours"] = duckdb::LogicalType::ANY;
-	read.named_parameters["lead_hours"] = duckdb::LogicalType::ANY;
-	read.named_parameters["latitude"] = duckdb::LogicalType::DOUBLE;
-	read.named_parameters["longitude"] = duckdb::LogicalType::DOUBLE;
-	read.named_parameters["bbox"] = duckdb::LogicalType::LIST(duckdb::LogicalType::DOUBLE);
+	using duckdb::LogicalType;
+	auto catalog = MakeScanFunction("icechunk_catalog", {LogicalType::VARCHAR}, CatalogBind);
+	loader.RegisterFunction(catalog);
+	auto variables = MakeScanFunction("icechunk_variables", {LogicalType::VARCHAR}, VariablesBind);
+	DeclareReadOptions(variables, {{"catalog_url", LogicalType::VARCHAR}});
+	loader.RegisterFunction(variables);
+
+	const ReadOptions shared = {{"catalog_url", LogicalType::VARCHAR},
+	                            {"snapshot_id", LogicalType::VARCHAR},
+	                            {"variable", LogicalType::VARCHAR},
+	                            {"init_time", LogicalType::TIMESTAMP_TZ},
+	                            {"min_lead_hours", LogicalType::ANY},
+	                            {"lead_hours", LogicalType::ANY}};
+
+	auto read = MakeScanFunction("read_icechunk", {LogicalType::VARCHAR}, ReadBind);
+	auto read_options = shared;
+	read_options.insert(read_options.end(), {{"latitude", LogicalType::DOUBLE},
+	                                        {"longitude", LogicalType::DOUBLE},
+	                                        {"bbox", LogicalType::LIST(LogicalType::DOUBLE)}});
+	DeclareReadOptions(read, read_options);
 	loader.RegisterFunction(read);
 
-	duckdb::TableFunction regions = MakeScanFunction(
-	    "read_icechunk_regions", {duckdb::LogicalType::VARCHAR}, RegionsBind);
-	regions.named_parameters["catalog_url"] = duckdb::LogicalType::VARCHAR;
-	regions.named_parameters["snapshot_id"] = duckdb::LogicalType::VARCHAR;
-	regions.named_parameters["variable"] = duckdb::LogicalType::VARCHAR;
-	regions.named_parameters["init_time"] = duckdb::LogicalType::TIMESTAMP_TZ;
-	regions.named_parameters["min_lead_hours"] = duckdb::LogicalType::ANY;
-	regions.named_parameters["lead_hours"] = duckdb::LogicalType::ANY;
-	regions.named_parameters["regions"] = duckdb::LogicalType::LIST(duckdb::LogicalType::STRUCT(
-	    {{"id", duckdb::LogicalType::VARCHAR}, {"wkb", duckdb::LogicalType::BLOB}}));
-	regions.named_parameters["region_crs"] = duckdb::LogicalType::VARCHAR;
-	regions.named_parameters["method"] = duckdb::LogicalType::VARCHAR;
+	auto regions = MakeScanFunction("read_icechunk_regions", {LogicalType::VARCHAR}, RegionsBind);
+	auto region_options = shared;
+	auto region_type = LogicalType::STRUCT({{"id", LogicalType::VARCHAR}, {"wkb", LogicalType::BLOB}});
+	region_options.insert(region_options.end(), {{"regions", LogicalType::LIST(region_type)},
+	                                            {"region_crs", LogicalType::VARCHAR},
+	                                            {"method", LogicalType::VARCHAR}});
+	DeclareReadOptions(regions, region_options);
 	loader.RegisterFunction(regions);
 }
 
@@ -597,7 +615,7 @@ static void RegisterReadFunctions(duckdb::ExtensionLoader &loader) {
 static duckdb::unique_ptr<duckdb::FunctionData> ProbeBind(duckdb::ClientContext &context,
                                                            duckdb::TableFunctionBindInput &input,
                                                            duckdb::vector<duckdb::LogicalType> &return_types,
-                                                           duckdb::vector<std::string> &names) {
+                                                           ColumnNames &names) {
 	RequireExternalAccess(context);
 	if (input.inputs.size() != 1) {
 		throw duckdb::BinderException("DuckIce probe takes exactly one argument");
@@ -800,7 +818,7 @@ static void BuildHostTestRows(HostTestGlobalState &state) {
 	}
 }
 
-static duckdb::unique_ptr<duckdb::FunctionData> HostTestBind(duckdb::ClientContext &context, duckdb::TableFunctionBindInput &input, duckdb::vector<duckdb::LogicalType> &return_types, duckdb::vector<std::string> &names) {
+static duckdb::unique_ptr<duckdb::FunctionData> HostTestBind(duckdb::ClientContext &context, duckdb::TableFunctionBindInput &input, duckdb::vector<duckdb::LogicalType> &return_types, ColumnNames &names) {
 	RequireExternalAccess(context);
 	if (!input.inputs.empty()) {
 		throw duckdb::BinderException("duckice_test_host takes no arguments");
@@ -824,17 +842,17 @@ static void HostTestFunction(duckdb::ClientContext &context, duckdb::TableFuncti
 	auto &state = input.global_state->Cast<HostTestGlobalState>();
 	idx_t remaining = state.row_id.size() - state.next_row;
 	if (remaining == 0) {
-		output.SetCardinality(0);
+		SetOutputCardinality(output, 0);
 		return;
 	}
 	idx_t count = duckdb::MinValue<idx_t>(remaining, idx_t(2048));
-	output.SetCardinality(count);
+	SetOutputCardinality(output, count);
 	const duckdb::vector<duckdb::Value> *columns[] = {&state.row_id, &state.event_time, &state.numbers,
 	                                                 &state.nested,   &state.wkb,       &state.long_text, &state.labels};
 	for (idx_t c = 0; c < output.ColumnCount(); c++) {
 		auto &column = *columns[c];
 		for (idx_t i = 0; i < count; i++) {
-			output.SetValue(c, i, column[state.next_row + i]);
+			output.data[c].SetValue(i, column[state.next_row + i]);
 		}
 	}
 	state.next_row += count;

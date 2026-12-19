@@ -59,7 +59,7 @@ SELECT * FROM read_icechunk_regions('{{repo_url}}', snapshot_id := '{{snapshot_f
     region_crs := 'grid_lonlat', bbox := [-1.0, -1.0, 1.0, 1.0],
     regions := [struct_pack(id := 'a', wkb := ST_AsWKB(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 1,0 0))'))::BLOB)])
 
-statement error [(?i)(exactly one spatial|latitude|bbox|selection)]
+statement error [(?i)(exactly one spatial|latitude|bbox|selection|invalid named parameter "regions")]
 SELECT * FROM read_icechunk('{{repo_url}}', snapshot_id := '{{snapshot_first}}',
     variable := 'temperature_2m', init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 0,
     latitude := 0.0, longitude := 0.0,

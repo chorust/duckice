@@ -41,7 +41,7 @@ from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RELEASE_ARTIFACT = REPO_ROOT / "build" / "release" / "duckice.duckdb_extension"
-EXPECTED_DUCKDB_VERSION = "v1.5.5"
+EXPECTED_DUCKDB_VERSION = os.environ.get("DUCKICE_EXPECTED_DUCKDB_VERSION", "v1.5.5")
 EXPECTED_DUCKDB_PLATFORM = "linux_arm64"
 EXPECTED_EXTENSION_VERSION = {"0.0.0", "v0.0.0"}
 DUCKICE_INIT_SYMBOL = "duckice_duckdb_cpp_init"

@@ -19,6 +19,9 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/main/settings.hpp"
+#ifdef DUCKICE_DUCKDB_V2
+#include "duckdb/common/vector/list_vector.hpp"
+#endif
 
 #include <climits>
 #include <cstring>
@@ -160,18 +163,26 @@ void MaterialiseViews(const DuckIceColumn &column, vector<ColumnView> &storage) 
 	}
 }
 
+template <class T>
+T *WritableFlatData(Vector &target) {
+#ifdef DUCKICE_DUCKDB_V2
+	return FlatVector::GetDataMutable<T>(target);
+#else
+	return FlatVector::GetData<T>(target);
+#endif
+}
+
 void CopyValidity(const ColumnView &view, Vector &target, idx_t start, idx_t count) {
-	auto &validity = FlatVector::Validity(target);
 	for (idx_t i = 0; i < count; i++) {
 		if (!view.IsValid(start + i)) {
-			validity.SetInvalid(i);
+			FlatVector::SetNull(target, i, true);
 		}
 	}
 }
 
 template <class T>
 void CopyPrimitive(const ColumnView &view, Vector &target, idx_t start, idx_t count) {
-	auto out = FlatVector::GetData<T>(target);
+	auto out = WritableFlatData<T>(target);
 	const T *in = view.TypedData<T>();
 	for (idx_t i = 0; i < count; i++) {
 		out[i] = in[start + i];
@@ -180,7 +191,7 @@ void CopyPrimitive(const ColumnView &view, Vector &target, idx_t start, idx_t co
 }
 
 void CopyVarchar(const ColumnView &view, Vector &target, idx_t start, idx_t count) {
-	auto out = FlatVector::GetData<string_t>(target);
+	auto out = WritableFlatData<string_t>(target);
 	const char *bytes = reinterpret_cast<const char *>(view.data);
 	// Offsets are absolute into the batch buffer; they stay valid because the
 	// batch is borrowed until the whole segment has been copied.
@@ -202,7 +213,7 @@ void CopyVarcharList(const ColumnView &view, Vector &target, idx_t start, idx_t 
 	if (!(view.child && view.child->column->kind == DUCKICE_COLUMN_VARCHAR)) {
 		throw InternalException("DuckIce: malformed VARCHAR[] child column");
 	}
-	auto out = FlatVector::GetData<list_entry_t>(target);
+	auto out = WritableFlatData<list_entry_t>(target);
 	idx_t child_needed = 0;
 	for (idx_t i = 0; i < count; i++) {
 		idx_t row = start + i;
@@ -219,7 +230,12 @@ void CopyVarcharList(const ColumnView &view, Vector &target, idx_t start, idx_t 
 	// explicitly because CopyVarchar writes at index 0..length).
 	ListVector::Reserve(target, child_needed);
 	ListVector::SetListSize(target, child_needed);
+#ifdef DUCKICE_DUCKDB_V2
+	auto &child = ListVector::GetChildMutable(target);
+#else
 	auto &child = ListVector::GetEntry(target);
+#endif
+	auto child_out = WritableFlatData<string_t>(child);
 	idx_t child_offset = 0;
 	for (idx_t i = 0; i < count; i++) {
 		idx_t row = start + i;
@@ -227,7 +243,6 @@ void CopyVarcharList(const ColumnView &view, Vector &target, idx_t start, idx_t 
 		uint64_t end = view.offsets[row + 1];
 		idx_t length = NumericCast<idx_t>(end - begin);
 		// Copy this row's child strings directly into the child vector at child_offset.
-		auto child_out = FlatVector::GetData<string_t>(child);
 		const char *bytes = reinterpret_cast<const char *>(view.child->data);
 		const uint64_t *offsets = view.child->offsets;
 		for (idx_t k = 0; k < length; k++) {
@@ -287,10 +302,10 @@ void CopyBatchSegment(const DuckIceBatch &batch, DataChunk &output, idx_t start,
 		MaterialiseViews(batch.columns[col], *storage);
 		views.push_back(std::move(storage));
 	}
+	SetOutputCardinality(output, count);
 	for (idx_t col = 0; col < batch.column_count; col++) {
 		CopyColumn((*views[col])[0], output.data[col], start, count);
 	}
-	output.SetCardinality(count);
 	output.Verify();
 }
 
@@ -312,7 +327,7 @@ unique_ptr<LocalTableFunctionState> ScanInitLocal(ExecutionContext &context, Tab
 void ScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<ScanGlobalState>();
 	if (state.finished) {
-		output.SetCardinality(0);
+		SetOutputCardinality(output, 0);
 		return;
 	}
 	for (;;) {
@@ -322,7 +337,7 @@ void ScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &
 			AbiCancel(state.scan);
 			state.ReleaseBatch();
 			state.finished = true;
-			output.SetCardinality(0);
+			SetOutputCardinality(output, 0);
 			return;
 		}
 		if (state.batch) {
@@ -353,7 +368,7 @@ void ScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &
 		case DUCKICE_STATUS_END:
 			state.ReleaseBatch();
 			state.finished = true;
-			output.SetCardinality(0);
+			SetOutputCardinality(output, 0);
 			return;
 		case DUCKICE_STATUS_ERROR:
 		default:
@@ -363,7 +378,7 @@ void ScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &
 	}
 }
 
-TableFunction MakeScanFunction(const string &name, const vector<LogicalType> &arguments,
+TableFunction MakeScanFunction(const char *name, const vector<LogicalType> &arguments,
                               table_function_bind_t bind) {
 	TableFunction function(name, arguments, ScanFunction, bind, ScanInitGlobal, ScanInitLocal);
 	// The bind callback declares the named parameters it accepts; the scan is a

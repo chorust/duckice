@@ -10,6 +10,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # the upstream extension build default, but keep it explicit for this target.
 set(EXTENSION_STATIC_BUILD ON CACHE BOOL "Build loadable extensions with DuckDB statically linked" FORCE)
 set(DUCKDB_EXPLICIT_PLATFORM "linux_arm64" CACHE STRING "DuckDB extension platform")
+# DuckDB 2.0's architecture pass walks source directories. In this build the
+# extension re-enters this directory, so use the compiler's platform baseline.
+set(DUCKDB_OPTIMIZATION_PROFILE "NONE" CACHE STRING "DuckDB architecture optimization profile")
 set(DUCKICE_RUST_TARGET "aarch64-unknown-linux-gnu" CACHE STRING "Rust target for duckice-ffi")
 # T012: test builds register the M0 probes (duckice_test_https / duckice_test_geos)
 # and compile the Rust staticlib with its `test-probes` feature. Release builds
@@ -83,6 +86,9 @@ else()
   build_loadable_extension(duckice "" src/duckice_extension.cpp src/scan.cpp src/host_runtime.cpp)
   add_dependencies(duckice_loadable_extension duckice_rust_build)
   target_compile_features(duckice_loadable_extension PRIVATE cxx_std_17)
+  if(DUCKDB_MAJOR_VERSION GREATER_EQUAL 2)
+    target_compile_definitions(duckice_loadable_extension PRIVATE DUCKICE_DUCKDB_V2=1)
+  endif()
   if(DUCKICE_TESTING)
     target_compile_definitions(duckice_loadable_extension PRIVATE DUCKICE_TESTING=1)
   endif()
