@@ -51,7 +51,15 @@ The initial `resource_limits.py` run also passed: twelve concurrent scans comple
 | Multi-chunk shards | `region_bytes.py` used two logical longitude chunks per physical shard. One region returned 8 rows, 171 variable bytes and 2 decodes. Two identical regions returned 16 rows for the same 171 bytes and 2 decodes. The empty region used zero variable bytes and decodes. Two regions in different inner chunks of the same shards returned 16 rows, 351 variable bytes and 4 decodes. The fixture reconciled bytes against the individual inner payload intervals and index intervals. |
 | Public benchmarks | `make test-online` passed 2/2 against the isolated release. The point benchmark took 132.17 s and checked all 209 rows and the Parquet round trip. The region benchmark took 64.89 s and checked 45 box rows, 5 center rows and all 10 group aggregates. An earlier post-review run identified the xarray Base64 `_FillValue` encoding on the fixed public snapshot. The successful rerun included the decoder for that encoding. |
 
+## Hosted CI and release verification (`v0.1.2`)
+
+Updated 2026-12-20. GitHub Actions workflow run `50475399682` (tag `v0.1.2`, commit `052d01b`, 2026-12-19) completed cleanly across all four pinned DuckDB runtimes (`v1.5.4`, `v1.5.5`, `v1.5.6`, `v2.0.0` on `linux_arm64`):
+
+- `Read pinned DuckDB versions`: passed.
+- `Build and offline regression` (4/4 runtimes): passed (clean-checkout build, Rust workspace tests, offline suite, zero `duckice_test_%` probes, static GEOS check).
+- `Public GFS benchmarks` (4/4 runtimes): passed (point and region benchmarks against the signed Spatial extension).
+- `Publish GitHub Release`: published `v0.1.2` with per-version `.zip`/`.duckdb_extension.gz` packages, `manifest.json`, and verified `SHA256SUMS`.
+
 ## Remaining acceptance work
 
-- Run GitHub Actions against these changes and retain the hosted artifact logs.
 - Public benchmark transport bytes by category remain unmeasured. The controlled HTTPS fixture provides the SC-005 byte accounting.

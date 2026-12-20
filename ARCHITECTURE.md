@@ -51,12 +51,12 @@ DuckIce 是只读 DuckDB 扩展。核心读取器接收仓库地址和查询条�
 
 **生命周期。** 计划用有界队列连接异步读取和 DuckDB 同步回调。限制并发、缓冲字节和几何掩膜大小。查询取消、消费提前结束或任一任务失败时停止调度、唤醒阻塞任务。实例继续跟踪已发请求和不可中断的解码工作，按 [FFI 契约](specs/001-read-icechunk/contracts/ffi-interface.md) 回收资源。禁止将网络错误转换为空结果。
 
-## 尚待验证的技术选择
+## 已验证的技术选择
 
-| 决策 | 验证办法 |
+| 决策 | 落地结果 |
 |---|---|
-| Rust 扩展与 DuckDB ABI | [001 计划](specs/001-read-icechunk/plan.md) 选择 C++ 薄层与 Rust staticlib。按 CLI 版本和平台构建，验证权限复核、嵌套参数和取消 |
-| Icechunk 与 Zarr 读取 | 从交接实验的 `icechunk`、`zarrs`、`zarrs_icechunk` 和 Tokio 组合起步，独立锁定依赖。记录 Range 响应字节，验证小窗口不会触发整个 shard 下载 |
-| 几何实现 | 使用 DuckDB Spatial 作为独立对照。比较候选库对洞、边界、无效几何的行为以及打包成本，再确定运行时依赖 |
+| Rust 扩展与 DuckDB ABI | 采用 C++ 薄层与 Rust staticlib，已在 `linux_arm64` 上针对 DuckDB `v1.5.4`–`v2.0.0` 构建并通过权限复核、嵌套参数与取消验证 |
+| Icechunk 与 Zarr 读取 | 锁定 `icechunk 2.4.2`、`zarrs`、`zarrs_icechunk` 与 Tokio（含两处本地补丁，见 [依赖补丁](docs/dependency-patches.md)）。离线回归与多块 shard 字节对账确认按需 Range 读取不会拉取整块 shard |
+| 几何实现 | 静态链接 GEOS 3.14.1（见 [GEOS 分发说明](docs/geos-distribution.md)），并与 DuckDB Spatial 的 `ST_Covers` 语义完成全网格对照 |
 
 001 约定见[实施计划中的维护分工](specs/001-read-icechunk/plan.md#约定的维护位置)。[详细设计](docs/duckice-design.md) 保存 SQL 草案、输入限制、公开快照和 Python 对照代码。新数据提供方应通过兼容性检查接入，避免在扫描路径中添加供应商默认值。

@@ -45,3 +45,7 @@ Thumbs.db
 test/fixtures/generated/
 __pycache__/
 *.pyc
+.pi/
+.omp/
+.specify/
+.claude/
