@@ -40,10 +40,10 @@ from urllib.parse import urlsplit
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_RELEASE_ARTIFACT = REPO_ROOT / "build" / "release" / "duckice.duckdb_extension"
+DEFAULT_RELEASE_ARTIFACT = REPO_ROOT / "build" / "release" / "extension" / "duckice" / "duckice.duckdb_extension"
 EXPECTED_DUCKDB_VERSION = os.environ.get("DUCKICE_EXPECTED_DUCKDB_VERSION", "v1.5.5")
-EXPECTED_DUCKDB_PLATFORM = "linux_arm64"
-EXPECTED_EXTENSION_VERSION = {"0.0.0", "v0.0.0"}
+EXPECTED_DUCKDB_PLATFORM = os.environ.get("DUCKICE_EXPECTED_DUCKDB_PLATFORM", "linux_arm64")
+EXPECTED_EXTENSION_VERSION = {"0.3.0", "v0.3.0"}
 DUCKICE_INIT_SYMBOL = "duckice_duckdb_cpp_init"
 PROBE_NAMES = ("duckice_test_https", "duckice_test_geos")
 COMMAND_TIMEOUT_SECONDS = 60
@@ -242,7 +242,7 @@ def validate_release_metadata(cli: str, artifact: Path) -> str:
         raise PackagingFailure(f"Unexpected release extension metadata row: {rows[0]!r}")
     if extension_version not in EXPECTED_EXTENSION_VERSION:
         raise PackagingFailure(
-            f"Release extension_version is {extension_version!r}; extension_config.cmake expects 0.0.0."
+            f"Release extension_version is {extension_version!r}; extension_config.cmake expects 0.3.0."
         )
     # For an explicit LOAD of a custom extension file, DuckDB 1.5.5 reports
     # an empty install_path in duckdb_extensions(); the successful LOAD above

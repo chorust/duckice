@@ -26,5 +26,12 @@
     "cli_asset": "duckdb-cli-linux-arm64.tar.gz",
     "cli_archive_sha256": "859e1875d2a9515fbb4bf8871061437a14af82320da68c753f094c4b776348fe",
     "spatial_archive_sha256": "f0bf8e87876af932f529ce0c57015e3ee39954de9c9eb5bc05f5eb9c212f4744"
+  },
+  {
+    "version": "v2.0.1",
+    "source_commit": "8d78114e90a53823803660bf821f6073ac87da8c",
+    "cli_asset": "duckdb-cli-linux-arm64.tar.gz",
+    "cli_archive_sha256": "84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7",
+    "spatial_archive_sha256": "a01a719379cc11c92d52012254ea408ef9262ed88e7b626b58994a33698ab415"
   }
 ]

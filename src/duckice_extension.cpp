@@ -8,6 +8,7 @@
 // Both are compiled only when DUCKICE_TESTING is defined, and the Rust side
 // rejects their op codes when built without the `test-probes` feature.
 
+#include "duckice_extension.hpp"
 #include "duckice_scan.hpp"
 
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -1135,16 +1136,40 @@ static void RegisterProbeFunctions(duckdb::ExtensionLoader &loader) {
 }
 #endif
 
+static void LoadInternal(duckdb::ExtensionLoader &loader) {
+	loader.SetDescription("Read-only Icechunk data access for DuckDB.");
+	RegisterReadFunctions(loader);
+#ifdef DUCKICE_TESTING
+	RegisterProbeFunctions(loader);
+#endif
+}
+
 } // namespace duckice
+
+namespace duckdb {
+
+void DuckiceExtension::Load(ExtensionLoader &loader) {
+	duckice::LoadInternal(loader);
+}
+
+std::string DuckiceExtension::Name() {
+	return "duckice";
+}
+
+std::string DuckiceExtension::Version() const {
+#ifdef EXT_VERSION_DUCKICE
+	return EXT_VERSION_DUCKICE;
+#else
+	return "";
+#endif
+}
+
+} // namespace duckdb
 
 extern "C" {
 
 DUCKDB_CPP_EXTENSION_ENTRY(duckice, loader) {
-	loader.SetDescription("Read-only Icechunk data access for DuckDB.");
-	duckice::RegisterReadFunctions(loader);
-#ifdef DUCKICE_TESTING
-	duckice::RegisterProbeFunctions(loader);
-#endif
+	duckice::LoadInternal(loader);
 }
 
 } // extern "C"

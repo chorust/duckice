@@ -58,6 +58,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check out extension-ci-tools submodule
+        run: git submodule update --init extension-ci-tools
       - name: Check out the matching DuckDB source
         uses: actions/checkout@v4
         with:
@@ -105,21 +107,19 @@ jobs:
         run: |
           test "$(git -C duckdb rev-parse HEAD)" = "$DUCKDB_SOURCE_COMMIT"
           mkdir -p artifacts
-          for build_dir in build/release build/test; do
-            cmake -S . -B "$build_dir" \
-              -DDUCKDB_EXPLICIT_VERSION="$DUCKDB_VERSION" \
-              -DGIT_COMMIT_HASH="$DUCKDB_SOURCE_COMMIT" \
-              -DOVERRIDE_GIT_DESCRIBE="$DUCKDB_VERSION-0-g${DUCKDB_SOURCE_COMMIT:0:8}" \
-              -DBUILD_UNITTESTS=OFF -DBUILD_SHELL=OFF
-          done
-          make release 2>&1 | tee artifacts/release.log
+          version_flags="-DDUCKDB_EXPLICIT_VERSION=$DUCKDB_VERSION -DGIT_COMMIT_HASH=$DUCKDB_SOURCE_COMMIT -DOVERRIDE_GIT_DESCRIBE=$DUCKDB_VERSION-0-g${DUCKDB_SOURCE_COMMIT:0:8}"
+          make release \
+            DUCKDB_PLATFORM=linux_arm64 \
+            CARGO_TARGET_DIR="$PWD/target" \
+            EXT_FLAGS="-DBUILD_UNITTESTS=OFF -DBUILD_SHELL=OFF -DNATIVE_ARCH=FALSE -DDUCKDB_OPTIMIZATION_PROFILE=NONE $version_flags" \
+            2>&1 | tee artifacts/release.log
           cargo test --locked --workspace --all-features 2>&1 | tee artifacts/rust.log
-          make test-build 2>&1 | tee artifacts/test-build.log
+          make test-build TEST_CMAKE_FLAGS="$version_flags" 2>&1 | tee artifacts/test-build.log
           make test-offline 2>&1 | tee artifacts/offline.log
 
       - name: Verify release package and host platform
         run: |
-          extension="$GITHUB_WORKSPACE/build/release/duckice.duckdb_extension"
+          extension="$GITHUB_WORKSPACE/build/release/extension/duckice/duckice.duckdb_extension"
           duckdb -unsigned -no-init -batch -bail -csv -noheader -c \
             "LOAD '$extension'; SELECT count(*) FROM duckdb_functions() WHERE function_name LIKE 'duckice_test_%';" \
             | tee artifacts/release-probes.log
@@ -136,7 +136,7 @@ jobs:
       - name: Stage the verified extension and runtime
         run: |
           mkdir -p dist
-          cp build/release/duckice.duckdb_extension dist/
+          cp build/release/extension/duckice/duckice.duckdb_extension dist/
           cp "$(command -v duckdb)" dist/duckdb
           cp "$RUNNER_TEMP/duckdb-cli/spatial.duckdb_extension" dist/
           sha256sum dist/duckice.duckdb_extension | cut -d ' ' -f 1 > dist/extension.sha256
@@ -193,6 +193,7 @@ jobs:
             "INSTALL '$PWD/build/release/spatial.duckdb_extension'; LOAD spatial;"
           mkdir -p artifacts
           make test-online PYTHON="$RUNNER_TEMP/duckice-python/bin/python" DUCKDB="$PWD/build/release/duckdb" \
+            EXTENSION_PATH=build/release/duckice.duckdb_extension \
             2>&1 | tee artifacts/online.log
 
       - name: Upload benchmark logs

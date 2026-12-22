@@ -1,0 +1,49 @@
+# Offline smoke test run by DuckDB's unittest runner in community-extensions CI.
+# Must not reference external hosts or require test/integration/run.py fixtures.
+require duckice
+
+query T
+SELECT DISTINCT function_name
+FROM duckdb_functions()
+WHERE function_name IN ('icechunk_catalog', 'icechunk_variables', 'read_icechunk', 'read_icechunk_regions')
+ORDER BY function_name;
+----
+icechunk_catalog
+icechunk_variables
+read_icechunk
+read_icechunk_regions
+
+# DESCRIBE returns the ten-column single-variable schema offline with no request.
+query TT rowsort
+SELECT column_name, column_type
+FROM (DESCRIBE SELECT * FROM read_icechunk('https://example.invalid/repo.icechunk',
+    snapshot_id := 'SNAP0', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 3,
+    latitude := 0.0, longitude := 0.0));
+----
+init_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+lead_time_sec	BIGINT
+longitude	DOUBLE
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+units	VARCHAR
+valid_time	TIMESTAMP WITH TIME ZONE
+value	FLOAT
+variable	VARCHAR
+
+# Bind-time validation rejects missing or incomplete spatial selectors offline.
+statement error
+SELECT * FROM read_icechunk('https://example.invalid/repo.icechunk',
+    snapshot_id := 'SNAP0', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 3);
+----
+Binder Error: read_icechunk requires exactly one spatial selection
+
+statement error
+SELECT * FROM read_icechunk('https://example.invalid/repo.icechunk',
+    snapshot_id := 'SNAP0', variable := 'temperature_2m',
+    init_time => TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours => 3,
+    latitude := 0.0);
+----
+Binder Error: read_icechunk latitude and longitude must be given together
