@@ -2,7 +2,7 @@
 
 [功能规格](../spec.md) · [计划](../plan.md) · [001 SQL 契约](../../001-read-icechunk/contracts/sql-interface.md)
 
-本契约在 `001` 基础上扩展 `read_icechunk` 与 `read_icechunk_regions`。`icechunk_catalog`、`icechunk_variables` 以及所有使用单变量 `variable` 的 `001` 查询保持完全不变。权限、来源解析、时间区间与显式 `NULL` 禁止规则均沿用 `001`。
+本契约在 `001` 基础上扩展 `read_icechunk` 与 `read_icechunk_regions`。既有四维查询沿用 `001` 的权限、时间区间与显式 `NULL` 禁止规则。目录解析沿用 [001 来源规则](../../001-read-icechunk/contracts/sql-interface.md)。当集合仅公布同一个已支持 WN3 仓库的两个地址且二者只相差末尾斜杠时，选择无尾斜杠的地址。
 
 ## 1. 参数扩展
 
@@ -12,12 +12,14 @@
 |---|---|---|
 | `variable` | `VARCHAR` | 001 单变量模式；与 `variables` 严格二选一 |
 | `variables` | `VARCHAR[]` | 多变量宽表模式；与 `variable` 严格二选一。长度 `1..=64`；每项非 NULL、非空、合法根组变量名（禁止 `/`、`\`、`..`、控制字符）；列表内按 ASCII 大小写不敏感必须唯一；不得与本次输出的元数据列名按 ASCII 大小写不敏感冲突 |
+| `statistic` | `VARCHAR` | 五维统计预报必填，四维预报省略。标签按快照的 `statistic` 坐标精确匹配，区分大小写，保留原字符串。显式 NULL 或空白标签报绑定错误 |
 
 - 显式传 `variable := NULL` 或 `variables := NULL` 报绑定错误。
 - 宽表模式下与元数据列名冲突的保留名集合（ASCII 大小写不敏感）：
   - `read_icechunk`（点或矩形）：`repo_uri`, `snapshot_id`, `init_time`, `lead_time_sec`, `valid_time`, `latitude`, `longitude`
   - `read_icechunk`（`points`）：上述 7 列 + `point_id`, `requested_latitude`, `requested_longitude`
   - `read_icechunk_regions`：上述 7 列 + `region_id`
+  - 传入 `statistic` 时，以上三种宽表均额外保留 `statistic`。
 
 ### 空间选择与匹配（`read_icechunk` 专用）
 
@@ -69,7 +71,8 @@
 | `read_icechunk` + `points` + `variables` | `repo_uri VARCHAR, snapshot_id VARCHAR, init_time TIMESTAMPTZ, lead_time_sec BIGINT, valid_time TIMESTAMPTZ, latitude DOUBLE, longitude DOUBLE, point_id VARCHAR, requested_latitude DOUBLE, requested_longitude DOUBLE, <var_1> FLOAT, ..., <var_N> FLOAT` |
 | `read_icechunk_regions` + `regions` + `variables` | `repo_uri VARCHAR, snapshot_id VARCHAR, init_time TIMESTAMPTZ, lead_time_sec BIGINT, valid_time TIMESTAMPTZ, latitude DOUBLE, longitude DOUBLE, region_id VARCHAR, <var_1> FLOAT, ..., <var_N> FLOAT` |
 
-- `latitude` 与 `longitude` 始终为匹配到的**实际源格点坐标**；`requested_latitude` 与 `requested_longitude` 保留用户传入的站点坐标。
+- 指定统计量时，以上各组合均在末尾追加非空 `statistic VARCHAR`。
+- `latitude` 与 `longitude` 为实际源格点坐标。五维布局的经度从 `[0, 360)` 归一化为 `[-180, 180)`，保留源索引和升序或降序轴上的破平规则。`requested_latitude` 与 `requested_longitude` 保留用户传入的站点坐标。
 - 宽表模式下每个 `<var_i>` 列均为可空 `FLOAT`，列名严格按 `variables` 中的原始字符串声明。单变量缺测仅置该列为 `NULL`，不丢弃行。
 
 ## 4. 使用示例
@@ -124,3 +127,6 @@ ORDER BY region_id, valid_time;
 | 站点数 > 4096、变量数 > 64、ID 字节超限、归属/结果/解码总内存超预算 | `resource`（9 / `OutOfRangeException`） |
 | `match := 'exact'` 下任一站点不在源格点上 | `selection`（7） |
 | `variables` 中任一变量不存在、维度/形状与共享坐标轴不匹配、dtype/codec 不支持 | `layout`（6） |
+| `statistic` 标签在快照中不存在 | `selection`（7），零变量块请求 |
+| 五维预报未指定 `statistic`、统计量坐标缺块、标签重复或空白 | `layout`（6），零变量块请求 |
+| 选中的压缩层超出预算 | `resource`（9），零变量块请求 |

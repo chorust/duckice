@@ -16,7 +16,7 @@ use zarrs::array::{Array, CodecOptions};
 use zarrs::storage::AsyncReadableStorageTraits;
 use zarrs_chunk_grid::ArraySubset;
 
-use crate::array::{DataArray, LayoutError};
+use crate::array::{ArrayShape, DataArray, LayoutError};
 use crate::blocks::{
     chunks_per_shard, minimum_block_point_bytes, plan_blocks_with_budget, table_bytes, BlockError,
     BlockPlan, BlockSelection, GridPoint, GridShape,
@@ -137,6 +137,7 @@ pub enum MultiSelection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiReadQuery<'a> {
     pub variables: &'a [String],
+    pub statistic: Option<&'a str>,
     pub init_micros: i64,
     pub min_lead_sec: i64,
     pub max_lead_sec: i64,
@@ -177,7 +178,17 @@ where
     data: DataArray<S>,
     shape: GridShape,
     chunk_shape: GridShape,
+    statistical_layer: Option<(crate::statistic::Layer, u64)>,
     blocks: BlockPlan,
+}
+
+/// A native subset is dense. A statistical layer yields only the selected
+/// points, in the same order as the block task's point slots.
+struct DenseSubset {
+    lat_start: u64,
+    lon_start: u64,
+    row_stride: usize,
+    lead_stride: usize,
 }
 
 /// The source points in grid order and the rows that each point contributes
@@ -272,12 +283,10 @@ impl SpatialPlan {
                 let Some(rows) = latitude.range(bbox.south(), bbox.north()) else {
                     return Ok(Self::default());
                 };
-                let Some(columns) = longitude.range(bbox.west(), bbox.east()) else {
-                    return Ok(Self::default());
-                };
+                let columns = longitude.ranges(bbox.west(), bbox.east());
                 let point_count = rows
                     .len()
-                    .checked_mul(columns.len())
+                    .checked_mul(columns.clone().map(|span| span.len()).sum())
                     .ok_or(BlockError::Budget)?;
                 let spatial_bytes = Self::bytes(point_count, point_count, false)?;
                 let planner_bytes = minimum_block_point_bytes(point_count)?;
@@ -287,7 +296,7 @@ impl SpatialPlan {
                     .ok_or(BlockError::Budget)?;
                 let mut spatial = Self::with_capacity(point_count, point_count, false);
                 for row in rows {
-                    for col in columns {
+                    for col in columns.clone().flatten() {
                         spatial.points.push(GridPoint::new(row as u64, col as u64));
                         spatial.latitude.push(lats[row]);
                         spatial.longitude.push(lons[col]);
@@ -419,32 +428,42 @@ where
         }
         let init = crate::array::open_coordinate(Arc::clone(&store), "init_time").await?;
         let lead = crate::array::open_coordinate(Arc::clone(&store), "lead_time").await?;
+        let (lat_name, lon_name) = spatial_names(query.statistic);
+        let mut coordinates = Vec::with_capacity(5);
+        coordinates.push(init.shape);
+        let statistic_index = if let Some(requested) = query.statistic {
+            let (shape, index) = crate::statistic::select(Arc::clone(&store), requested).await?;
+            coordinates.push(shape);
+            Some(index)
+        } else {
+            None
+        };
         let (lat_shape, lon_shape, lat_values, lon_values) = match predecoded_axes {
             Some(axes) => (
                 crate::array::ArrayShape {
                     shape: vec![axes.latitude.len() as u64],
-                    dimension_names: vec!["latitude".to_owned()],
+                    dimension_names: vec![lat_name.to_owned()],
                 },
                 crate::array::ArrayShape {
                     shape: vec![axes.longitude.len() as u64],
-                    dimension_names: vec!["longitude".to_owned()],
+                    dimension_names: vec![lon_name.to_owned()],
                 },
                 axes.latitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
                 axes.longitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
             ),
             None => {
-                let latitude =
-                    crate::array::open_coordinate(Arc::clone(&store), "latitude").await?;
-                let longitude =
-                    crate::array::open_coordinate(Arc::clone(&store), "longitude").await?;
-                let lat_values = read_f64(&latitude.array).await?;
-                let lon_values = read_f64(&longitude.array).await?;
-                (latitude.shape, longitude.shape, lat_values, lon_values)
+                let [(lat_shape, lat_values), (lon_shape, lon_values)] =
+                    read_spatial_axes(&store, query.statistic).await?;
+                (lat_shape, lon_shape, lat_values, lon_values)
             }
         };
         let latitude = ValidatedAxis::new(&lat_values, Axis::Latitude)?;
-        let longitude = ValidatedAxis::new(&lon_values, Axis::Longitude)?;
-        let coordinates = [init.shape.clone(), lead.shape.clone(), lat_shape, lon_shape];
+        let longitude = if statistic_index.is_some() {
+            ValidatedAxis::from_x(&lon_values)?
+        } else {
+            ValidatedAxis::new(&lon_values, Axis::Longitude)?
+        };
+        coordinates.extend([lead.shape, lat_shape, lon_shape]);
 
         let variable_count = query.variables.len();
         let data_array_bytes = table_bytes::<DataArray<S>>(variable_count)?;
@@ -533,26 +552,52 @@ where
         let mut max_decode_work_bytes = 0;
         let mut projected_buffer_bytes = check_decode_budget(result_bytes, max_decode_work_bytes)?;
         for data in data_arrays {
-            let shape = GridShape::from_slice(&data.shape.shape)
-                .ok_or_else(|| LayoutError::new(&data.name, "shape is not four-dimensional"))?;
+            // A selected statistic is constant throughout a scan. The planner only
+            // needs the other four axes, with physical indices kept unchanged.
+            let shape = match data.array.shape() {
+                &[init, _, lead, y, x] => GridShape::new(init, lead, y, x),
+                lengths => GridShape::from_slice(lengths)
+                    .ok_or_else(|| LayoutError::new(&data.name, "invalid forecast shape"))?,
+            };
             let outer = chunk_shape_of(&data)?;
-            let inner = shard_shape_of(&data)?;
-            let chunk_shape = inner.unwrap_or(outer);
-            let shard_shape = inner.map(|_| outer);
-            if row_count != 0 {
-                // A codec can hold a full logical chunk, the subset and a
-                // scratch copy. A sharded decode also holds the shard index.
-                let chunk_bytes = checked_grid_bytes(chunk_shape, 3 * size_of::<f32>() as u64)?;
-                let index_bytes = shard_shape
-                    .map(|shard| checked_grid_bytes(chunks_per_shard(chunk_shape, shard)?, 3 * 16))
-                    .transpose()?
-                    .unwrap_or(0);
-                let decode_work_bytes = chunk_bytes
-                    .checked_add(index_bytes)
-                    .ok_or_else(|| ReaderError::Budget("decoder buffer size overflow".into()))?;
-                max_decode_work_bytes = max_decode_work_bytes.max(decode_work_bytes);
-                projected_buffer_bytes = check_decode_budget(result_bytes, max_decode_work_bytes)?;
-            }
+            let statistical_layer = data.layer.zip(statistic_index);
+            let (chunk_shape, shard_shape, decode_work_bytes) = if let Some((_, index)) =
+                statistical_layer
+            {
+                let bytes = crate::statistic::working_bytes(
+                    &data.array,
+                    outer,
+                    init_match.index as u64,
+                    index,
+                    &lead_indices,
+                    spatial.points.len(),
+                )
+                .await?;
+                (outer, None, bytes)
+            } else {
+                let inner = shard_shape_of(&data)?;
+                let chunk_shape = inner.unwrap_or(outer);
+                let shard_shape = inner.map(|_| outer);
+                let bytes = if row_count == 0 {
+                    0
+                } else {
+                    // Native codecs can hold the logical chunk, a subset and a
+                    // scratch copy. Sharded decoding also holds the shard index.
+                    let chunk_bytes = checked_grid_bytes(chunk_shape, 3 * size_of::<f32>() as u64)?;
+                    let index_bytes = shard_shape
+                        .map(|shard| {
+                            checked_grid_bytes(chunks_per_shard(chunk_shape, shard)?, 3 * 16)
+                        })
+                        .transpose()?
+                        .unwrap_or(0);
+                    chunk_bytes
+                        .checked_add(index_bytes)
+                        .ok_or_else(|| ReaderError::Budget("decoder buffer size overflow".into()))?
+                };
+                (chunk_shape, shard_shape, bytes)
+            };
+            max_decode_work_bytes = max_decode_work_bytes.max(decode_work_bytes);
+            projected_buffer_bytes = check_decode_budget(result_bytes, max_decode_work_bytes)?;
             let blocks = plan_variable_blocks(
                 &BlockSelection {
                     shape,
@@ -568,6 +613,7 @@ where
                 data,
                 shape,
                 chunk_shape,
+                statistical_layer,
                 blocks,
             });
         }
@@ -588,13 +634,17 @@ where
     }
 
     /// The (index, value) pairs of the latitude and longitude axes.
-    pub async fn read_axes(store: &Arc<S>) -> Result<GridAxes, ReaderError> {
-        let latitude = crate::array::open_coordinate(Arc::clone(store), "latitude").await?;
-        let longitude = crate::array::open_coordinate(Arc::clone(store), "longitude").await?;
-        let lats = read_f64(&latitude.array).await?;
-        let lons = read_f64(&longitude.array).await?;
+    pub async fn read_axes(
+        store: &Arc<S>,
+        statistic: Option<&str>,
+    ) -> Result<GridAxes, ReaderError> {
+        let [(_, lats), (_, lons)] = read_spatial_axes(store, statistic).await?;
         validate_latitude(&lats)?;
-        validate_longitude(&lons)?;
+        if statistic.is_some() {
+            ValidatedAxis::from_x(&lons)?;
+        } else {
+            validate_longitude(&lons)?;
+        }
         Ok(GridAxes {
             latitude: lats
                 .into_iter()
@@ -668,59 +718,70 @@ where
             let mut col_validity = vec![0u8; validity_bytes];
             for task in &var.blocks.tasks {
                 let _permit = execution.acquire_decode_permit().await?;
-                let shape = task.shape.to_array();
-                let (lat_lo, lat_hi, lon_lo, lon_hi) = task.points.iter().fold(
-                    (u64::MAX, 0, u64::MAX, 0),
-                    |(lat_lo, lat_hi, lon_lo, lon_hi), point| {
-                        (
-                            lat_lo.min(point.local_lat),
-                            lat_hi.max(point.local_lat + 1),
-                            lon_lo.min(point.local_lon),
-                            lon_hi.max(point.local_lon + 1),
-                        )
-                    },
-                );
-                let lat_extent = lat_hi - lat_lo;
-                let lon_extent = lon_hi - lon_lo;
-                let extent = [1u64, shape[1], lat_extent, lon_extent];
-                let elements = extent
-                    .iter()
-                    .try_fold(1u64, |acc, n| acc.checked_mul(*n))
-                    .ok_or_else(|| ReaderError::Budget("chunk size overflow".into()))?;
-                let mut offsets = task.offsets(var.chunk_shape);
-                offsets[0] = self.init_index;
-                offsets[2] += lat_lo;
-                offsets[3] += lon_lo;
-                let end: Vec<u64> = std::iter::zip(offsets, extent)
-                    .map(|(o, n)| o + n)
-                    .collect();
-                let subset = ArraySubset::new_with_start_end_exc(offsets.to_vec(), end).map_err(
-                    |error| {
-                        ReaderError::Layout(LayoutError::new(
+                let (decoded, dense) = if let Some((layer, index)) = var.statistical_layer {
+                    let samples = layer.samples(&var.data, index, task, execution).await?;
+                    (samples, None)
+                } else {
+                    let shape = task.shape.to_array();
+                    let (lat_lo, lat_hi, lon_lo, lon_hi) = task.points.iter().fold(
+                        (u64::MAX, 0, u64::MAX, 0),
+                        |(lat_lo, lat_hi, lon_lo, lon_hi), point| {
+                            (
+                                lat_lo.min(point.local_lat),
+                                lat_hi.max(point.local_lat + 1),
+                                lon_lo.min(point.local_lon),
+                                lon_hi.max(point.local_lon + 1),
+                            )
+                        },
+                    );
+                    let lat_extent = lat_hi - lat_lo;
+                    let lon_extent = lon_hi - lon_lo;
+                    let extent = [1u64, shape[1], lat_extent, lon_extent];
+                    let elements = extent
+                        .iter()
+                        .try_fold(1u64, |acc, n| acc.checked_mul(*n))
+                        .ok_or_else(|| ReaderError::Budget("chunk size overflow".into()))?;
+                    let mut offsets = task.offsets(var.chunk_shape);
+                    offsets[0] = self.init_index;
+                    offsets[2] += lat_lo;
+                    offsets[3] += lon_lo;
+                    let end: Vec<u64> = std::iter::zip(offsets, extent)
+                        .map(|(o, n)| o + n)
+                        .collect();
+                    let subset = ArraySubset::new_with_start_end_exc(offsets.to_vec(), end)
+                        .map_err(|error| {
+                            ReaderError::Layout(LayoutError::new(
+                                &var.data.name,
+                                format!("invalid chunk subset: {error}"),
+                            ))
+                        })?;
+                    let decoded: Vec<f32> = var
+                        .data
+                        .array
+                        .async_retrieve_array_subset_opt(&subset, &options)
+                        .await
+                        .map_err(|error| {
+                            ReaderError::Session(SessionError::Transport(redact(&format!(
+                                "decoding chunk {:?} failed: {error}",
+                                task.key.indices
+                            ))))
+                        })?;
+                    if decoded.len() as u64 != elements {
+                        return Err(ReaderError::Layout(LayoutError::new(
                             &var.data.name,
-                            format!("invalid chunk subset: {error}"),
-                        ))
-                    },
-                )?;
-                let decoded: Vec<f32> = var
-                    .data
-                    .array
-                    .async_retrieve_array_subset_opt(&subset, &options)
-                    .await
-                    .map_err(|error| {
-                        ReaderError::Session(SessionError::Transport(redact(&format!(
-                            "decoding chunk {:?} failed: {error}",
-                            task.key.indices
-                        ))))
-                    })?;
-                if decoded.len() as u64 != elements {
-                    return Err(ReaderError::Layout(LayoutError::new(
-                        &var.data.name,
-                        format!("decoded {} elements, expected {elements}", decoded.len()),
-                    )));
-                }
-                let stride_lat = lon_extent as usize;
-                let lat_width = lat_extent as usize;
+                            format!("decoded {} elements, expected {elements}", decoded.len()),
+                        )));
+                    }
+                    (
+                        decoded,
+                        Some(DenseSubset {
+                            lat_start: lat_lo,
+                            lon_start: lon_lo,
+                            row_stride: lon_extent as usize,
+                            lead_stride: (lon_extent * lat_extent) as usize,
+                        }),
+                    )
+                };
                 for lead in &task.leads {
                     let lead_pos = self
                         .leads
@@ -729,12 +790,14 @@ where
                             index: lead.source_index,
                             len: var.shape.lead_time,
                         })?;
-                    let lead_base = (lead.local_index as usize) * (lat_width * stride_lat);
                     let row_lead_base = lead_pos * rows_per_lead;
-                    for point in &task.points {
-                        let value = decoded[lead_base
-                            + (point.local_lat - lat_lo) as usize * stride_lat
-                            + (point.local_lon - lon_lo) as usize];
+                    for (i, point) in task.points.iter().enumerate() {
+                        let index = dense.as_ref().map_or(i, |subset| {
+                            lead.local_index as usize * subset.lead_stride
+                                + (point.local_lat - subset.lat_start) as usize * subset.row_stride
+                                + (point.local_lon - subset.lon_start) as usize
+                        });
+                        let value = decoded[index];
                         if !crate::array::is_missing(value, &var.data.missing_values) {
                             let point_rows = self.spatial.point_rows(point.source).ok_or(
                                 BlockError::PointOutOfRange {
@@ -921,6 +984,36 @@ fn check_decode_budget(result_bytes: u64, decode_work_bytes: u64) -> Result<u64,
     Ok(projected_buffer_bytes)
 }
 
+fn spatial_names(statistic: Option<&str>) -> (&'static str, &'static str) {
+    if statistic.is_some() {
+        ("y", "x")
+    } else {
+        ("latitude", "longitude")
+    }
+}
+
+async fn read_spatial_axes<S: AsyncReadableStorageTraits + 'static>(
+    store: &Arc<S>,
+    statistic: Option<&str>,
+) -> Result<[(ArrayShape, Vec<f64>); 2], ReaderError> {
+    let (lat_name, lon_name) = spatial_names(statistic);
+    let latitude = crate::array::open_coordinate(Arc::clone(store), lat_name).await?;
+    let longitude = crate::array::open_coordinate(Arc::clone(store), lon_name).await?;
+    let lats = read_f64(&latitude.array).await?;
+    let mut lons = read_f64(&longitude.array).await?;
+    if statistic.is_some() {
+        for x in &mut lons {
+            if !(0.0..360.0).contains(x) {
+                return Err(LayoutError::new("x", "expected longitudes in [0,360)").into());
+            }
+            if *x >= 180.0 {
+                *x -= 360.0;
+            }
+        }
+    }
+    Ok([(latitude.shape, lats), (longitude.shape, lons)])
+}
+
 /// Read a whole coordinate array as `i64` (init_time) or `f64`.
 async fn read_i64<S: AsyncReadableStorageTraits + 'static>(
     array: &Array<S>,
@@ -960,17 +1053,25 @@ fn chunk_shape_of<S: AsyncReadableStorageTraits + 'static>(
 ) -> Result<GridShape, ReaderError> {
     let grid = data.array.chunk_grid();
     let shape = grid
-        .chunk_shape(&[0, 0, 0, 0])
+        .chunk_shape(&[0; 5][..data.array.shape().len()])
         .map_err(|e| ReaderError::Layout(LayoutError::new(&data.name, e.to_string())))?;
     let shape = shape.ok_or_else(|| {
         ReaderError::Layout(LayoutError::new(&data.name, "regular chunk grid required"))
     })?;
-    GridShape::from_slice(&shape.iter().map(|v| v.get()).collect::<Vec<u64>>()).ok_or_else(|| {
-        ReaderError::Layout(LayoutError::new(
-            &data.name,
-            "chunk shape is not four-dimensional",
-        ))
-    })
+    if let &[_, _, _, y, x] = data.array.shape() {
+        let layer = GridShape::new(1, 1, y, x);
+        if !shape.iter().map(|v| v.get()).eq([1, 1, 1, y, x]) {
+            return Err(LayoutError::new(
+                &data.name,
+                "expected one spatial layer per statistic and lead chunk",
+            )
+            .into());
+        }
+        return Ok(layer);
+    }
+    Ok(GridShape::from_array(std::array::from_fn(|i| {
+        shape[i].get()
+    })))
 }
 
 fn checked_grid_bytes(shape: GridShape, element_bytes: u64) -> Result<u64, ReaderError> {

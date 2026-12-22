@@ -2,8 +2,8 @@
 #
 # Layout: `crates/duckice-core` is the reader library (Icechunk sessions, Zarr
 # arrays, spatial selection), `crates/duckice-ffi` is the staticlib exported to
-# the C++ DuckDB table-function layer through the internal C ABI v1 recorded in
-# specs/001-read-icechunk/contracts/ffi-interface.md.
+# the C++ DuckDB table-function layer through the internal C ABI recorded in
+# specs/002-batch-points-multivariable/contracts/ffi-interface.md.
 #
 # Dependency versions and feature sets are the ones pinned in
 # specs/001-read-icechunk/research.md; this file must not drift from them.

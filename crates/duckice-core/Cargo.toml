@@ -32,6 +32,7 @@ object_store = { version = "=0.14.3", default-features = false, features = ["htt
 serde = { version = "=1.0.230", features = ["derive"] }
 zarrs = { version = "=0.23.14", features = ["async", "bitround"] }
 zarrs_chunk_grid = "=0.5.1"
+zstd = "=0.13.6"
 zarrs_icechunk = { version = "=0.7.1", default-features = false, features = ["object-store-http"] }
 tokio = { version = "=1.54.2", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 tokio-util = { version = "=0.7.20", features = ["rt"] }

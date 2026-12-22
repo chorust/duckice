@@ -534,6 +534,7 @@ dependencies = [
  "zarrs",
  "zarrs_chunk_grid",
  "zarrs_icechunk",
+ "zstd 0.13.6",
 ]
 
 [[package]]

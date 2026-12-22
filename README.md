@@ -63,6 +63,25 @@ ORDER BY lead_time_sec;
 
 The query opens an anonymous HTTPS repository read-only and pins the requested snapshot for that execution. Values confirmed as missing remain in the output as `NULL`. Use `COPY` to export results through DuckDB.
 
+## WeatherNext 3
+
+For the Dynamical WeatherNext 3 (WN3) collections, select one ensemble statistic by its exact label (`mean`, `p10`, `p25`, `p50`, `p75`, or `p90`). Both read functions append a `statistic VARCHAR` column when the argument is present. Leave it out for four-dimensional forecasts such as GFS. An absent or unknown statistic on WN3 fails before reading variable chunks.
+
+```sql
+SELECT valid_time, latitude, longitude, statistic, value, units
+FROM read_icechunk(
+    'https://google-weathernext3.r2.dynamical.org/google-weathernext3-forecast-15-day-0-1-degree-virtual/v0.2.0.icechunk',
+    snapshot_id := 'D3ERK9HN9P2DR69XSN00',
+    variable := 'wind_speed_100m', statistic := 'mean',
+    init_time := TIMESTAMPTZ '2026-12-20 00:00:00+00', lead_hours := 1,
+    latitude := 34.3, longitude := 108.9, match := 'nearest'
+);
+```
+
+The 15-day and 48-hour 0.1° products include `wind_speed_10m` and `wind_speed_100m` in m/s. The 0.05° products contain `temperature_2m` and `dew_point_temperature_2m`. The first lead is one hour. Use `min_lead_hours` and `lead_hours` to bound the scan. Each selected variable, statistic and lead requires downloading a compressed global layer, even for one point. Batch stations with `points` to share that work.
+
+Queries and results use longitudes in `[-180, 180)` for both grids. For example, use `-110` for WN3 source longitude `250`. Use nearest matching for decimal coordinates that differ from the stored floating-point values. External chunk reads are limited to the WN3 repository origin `https://google-weathernext3.r2.dynamical.org` and the HTTPS chunk prefix `https://wn.dynamical.org/chunks/`.
+
 ## Explicit catalog discovery
 
 Catalog access is opt-in. Discovery functions only read the supplied STAC catalog and do not open an Icechunk repository:
@@ -88,10 +107,10 @@ A collection ID can then be used as the `source` argument to either read functio
 
 `read_icechunk` accepts `points := STRUCT(id VARCHAR, latitude DOUBLE, longitude DOUBLE)[]` (1–4096 unique non-blank IDs) alongside optional `match := 'nearest' | 'exact'` (default `'nearest'` for `points`, `'exact'` for single-point `latitude`/`longitude`). Nearest matching uses absolute latitude distance and 360° periodic longitude distance (ties select the smaller source index). Stations sharing a grid cell or logical chunk decode once while emitting separate rows with `point_id`, `requested_latitude`, `requested_longitude`, and actual source `latitude`/`longitude`.
 
-Both `read_icechunk` and `read_icechunk_regions` accept `variables := VARCHAR[]` (1–64 names, mutually exclusive with `variable`). Passing `variables` switches the output to a wide schema that replaces `variable`, `units`, and `value` with one nullable `FLOAT` column per requested variable in order, validating all variables against the shared 4-D coordinate axes before reading variable chunks. Per-variable chunk/shard shapes may differ. See [specs/002-batch-points-multivariable/contracts/sql-interface.md](specs/002-batch-points-multivariable/contracts/sql-interface.md) for the full schema matrix and reserved column rules.
+Both `read_icechunk` and `read_icechunk_regions` accept `variables := VARCHAR[]` (1–64 names, mutually exclusive with `variable`). Passing `variables` switches the output to a wide schema that replaces `variable`, `units`, and `value` with one nullable `FLOAT` column per requested variable in order, validating all variables against the shared forecast grid and selected statistic (if present) before reading variable chunks. Per-variable chunk/shard shapes may differ. See [specs/002-batch-points-multivariable/contracts/sql-interface.md](specs/002-batch-points-multivariable/contracts/sql-interface.md) for the full schema matrix and reserved column rules.
 
 ## Scope and constraints
 
-The current reader supports read-only Icechunk v2 repositories over anonymous HTTPS, explicit snapshots or the `main` tip resolved once per execution, single (`variable`) or same-grid multi-variable (`variables`, 1–64) float32 four-dimensional arrays, exact UTC initialization time, exact/nearest grid points, bounding boxes, and planar multi-region reads. Binding checks source parameters, reserved column names, and input budgets offline. Execution checks layouts, codecs, and scan budgets before requesting variable chunks. Ordinary SQL filters may run after storage reads.
+The current reader supports read-only Icechunk v2 repositories over anonymous HTTPS, explicit snapshots or the `main` tip resolved once per execution, single (`variable`) or same-grid multi-variable (`variables`, 1–64) float32 arrays on a four-dimensional forecast grid or a selected five-dimensional statistical slice, exact UTC initialization time, exact/nearest grid points, bounding boxes, and planar multi-region reads. Binding checks source parameters, reserved column names, and input budgets offline. Execution checks layouts, codecs, and scan budgets before requesting variable chunks. Ordinary SQL filters may run after storage reads.
 
 The public benchmark uses NOAA Global Forecast System data served through Dynamical's STAC and Icechunk repositories. Follow the upstream dataset terms and attribution when using or redistributing data; DuckIce does not relicense the forecast data.

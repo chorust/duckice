@@ -1,4 +1,4 @@
-// DuckIce host layer: the C++ side of the internal C ABI v1.
+// DuckIce host layer: the C++ side of the internal C ABI.
 //
 // T012: the DuckDB table-function shell shared by every DuckIce scan. It
 // * checks `enable_external_access` at bind time *and* again in init_global,
@@ -17,6 +17,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/main/settings.hpp"
 #ifdef DUCKICE_DUCKDB_V2
@@ -290,8 +291,10 @@ void CopyColumn(const ColumnView &view, Vector &target, idx_t start, idx_t count
 
 } // namespace
 
-void CopyBatchSegment(const DuckIceBatch &batch, DataChunk &output, idx_t start, idx_t count) {
-	if (count == 0 || start + count > batch.rows || batch.column_count != output.ColumnCount()) {
+void CopyBatchSegment(const DuckIceBatch &batch, DataChunk &output, idx_t start, idx_t count,
+                      const std::string &statistic) {
+	const auto columns = batch.column_count + (statistic.empty() ? 0 : 1);
+	if (count == 0 || start + count > batch.rows || columns != output.ColumnCount()) {
 		throw InternalException("DuckIce: batch segment out of range");
 	}
 	// Each column's views live in its own stable allocation for the copy.
@@ -305,6 +308,16 @@ void CopyBatchSegment(const DuckIceBatch &batch, DataChunk &output, idx_t start,
 	SetOutputCardinality(output, count);
 	for (idx_t col = 0; col < batch.column_count; col++) {
 		CopyColumn((*views[col])[0], output.data[col], start, count);
+	}
+	// The reader validated the selector before emitting this batch. Its label
+	// is constant across all rows, so it never needs a Rust batch buffer.
+	if (!statistic.empty()) {
+		auto &column = output.data[batch.column_count];
+#ifdef DUCKICE_DUCKDB_V2
+		column.Reference(Value(statistic), count_t(count));
+#else
+		column.Reference(Value(statistic));
+#endif
 	}
 	output.Verify();
 }
@@ -344,7 +357,8 @@ void ScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &
 			const auto rows = NumericCast<idx_t>(state.batch->rows);
 			const auto count = MinValue<idx_t>(rows - state.cursor, STANDARD_VECTOR_SIZE);
 			if (count != 0) {
-				CopyBatchSegment(*state.batch, output, state.cursor, count);
+				const auto &bind = input.bind_data->Cast<ScanBindData>();
+				CopyBatchSegment(*state.batch, output, state.cursor, count, bind.request->statistic);
 				state.cursor += count;
 			}
 			if (state.cursor == rows) {

@@ -1,6 +1,6 @@
 [package]
 name = "duckice-ffi"
-description = "DuckIce internal C ABI v1 static library consumed by the C++ DuckDB extension layer"
+description = "DuckIce internal C ABI static library consumed by the C++ DuckDB extension layer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

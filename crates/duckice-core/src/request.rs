@@ -72,9 +72,11 @@ const REGIONS_WIDE_RESERVED_COLUMNS: &[&str] = &["region_id"];
 
 /// Return true if `name` collides (ASCII case-insensitively) with any metadata
 /// column emitted in wide-table mode for `output_kind`.
-pub fn is_reserved_wide_column(name: &str, output_kind: OutputKind) -> bool {
+pub fn is_reserved_wide_column(name: &str, output_kind: OutputKind, has_statistic: bool) -> bool {
     let lower = name.to_ascii_lowercase();
-    if BASE_WIDE_RESERVED_COLUMNS.contains(&lower.as_str()) {
+    if BASE_WIDE_RESERVED_COLUMNS.contains(&lower.as_str())
+        || (has_statistic && lower == "statistic")
+    {
         return true;
     }
     match output_kind {
@@ -463,6 +465,7 @@ impl VariableList {
     pub fn parse_wide<'a>(
         names: impl IntoIterator<Item = &'a str>,
         output_kind: OutputKind,
+        has_statistic: bool,
     ) -> Result<Self, RequestError> {
         let mut parsed = Vec::new();
         let mut seen = HashSet::new();
@@ -473,7 +476,7 @@ impl VariableList {
                 ));
             }
             Self::validate_name(name)?;
-            if is_reserved_wide_column(name, output_kind) {
+            if is_reserved_wide_column(name, output_kind, has_statistic) {
                 return Err(RequestError::selection(format!(
                     "variable name '{name}' collides with a wide-table metadata column",
                 )));
@@ -2228,53 +2231,63 @@ mod tests {
     #[test]
     fn wide_variable_list_enforces_limits_uniqueness_and_reserved_columns() {
         let ok = VariableList::parse_wide(
-            ["temperature_2m", "wind_u_10m", "region_id"],
+            ["temperature_2m", "wind_u_10m", "region_id", "StatIsTic"],
             OutputKind::PointOrBbox,
+            false,
         )
         .unwrap();
-        assert_eq!(ok.len(), 3);
+        assert_eq!(ok.len(), 4);
 
         assert_eq!(
-            VariableList::parse_wide([], OutputKind::PointOrBbox)
+            VariableList::parse_wide([], OutputKind::PointOrBbox, false)
                 .unwrap_err()
                 .code(),
             ErrorCode::Selection
         );
         let too_many: Vec<String> = (0..65).map(|i| format!("v{i}")).collect();
         assert_eq!(
-            VariableList::parse_wide(too_many.iter().map(String::as_str), OutputKind::PointOrBbox)
-                .unwrap_err()
-                .code(),
+            VariableList::parse_wide(
+                too_many.iter().map(String::as_str),
+                OutputKind::PointOrBbox,
+                false
+            )
+            .unwrap_err()
+            .code(),
             ErrorCode::Resource
         );
         assert_eq!(
-            VariableList::parse_wide(["t2m", "T2M"], OutputKind::PointOrBbox)
+            VariableList::parse_wide(["t2m", "T2M"], OutputKind::PointOrBbox, false)
                 .unwrap_err()
                 .code(),
             ErrorCode::Selection
         );
         assert_eq!(
-            VariableList::parse_wide(["Latitude"], OutputKind::PointOrBbox)
+            VariableList::parse_wide(["Latitude"], OutputKind::PointOrBbox, false)
                 .unwrap_err()
                 .code(),
             ErrorCode::Selection
         );
         assert_eq!(
-            VariableList::parse_wide(["POINT_ID"], OutputKind::Points)
+            VariableList::parse_wide(["POINT_ID"], OutputKind::Points, false)
                 .unwrap_err()
                 .code(),
             ErrorCode::Selection
         );
-        assert!(VariableList::parse_wide(["point_id"], OutputKind::Regions).is_ok());
+        assert!(VariableList::parse_wide(["point_id"], OutputKind::Regions, false).is_ok());
         assert_eq!(
-            VariableList::parse_wide(["region_id"], OutputKind::Regions)
+            VariableList::parse_wide(["region_id"], OutputKind::Regions, false)
                 .unwrap_err()
                 .code(),
             ErrorCode::Selection
         );
-        for name in ["bad\nname", "bad\u{0085}name", "\u{00a0}\u{2003}"] {
+        for name in [
+            "bad\nname",
+            "bad\u{0085}name",
+            "\u{00a0}\u{2003}",
+            "StatIsTic",
+        ] {
             assert_eq!(
-                VariableList::parse_wide([name], OutputKind::PointOrBbox)
+                VariableList::parse_wide([name], OutputKind::PointOrBbox, true)
                     .unwrap_err()
                     .code(),
                 ErrorCode::Selection

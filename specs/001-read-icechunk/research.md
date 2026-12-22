@@ -39,6 +39,12 @@ B4/B8 表示依次使用 bytes(little) 和 Blosc(zstd, clevel=3, shuffle=shuffle
 
 变量 NaN、已确认的 _FillValue 或 missing_value 转 NULL。样本 _FillValue 为编码后的 NaN，先按元数据约定解码，禁止把编码文本直接当数值。有限填充值须有明确缺测声明，正常存储默认值不能一概丢弃。无法解释的缺测声明报 layout。合法缺块按 Zarr 填充值还原再应用缺测规则，缺失被清单引用的对象报 transport。坐标缺块或非有限值报 layout，不合成时间或位置。
 
+### 五维统计预报编码增量
+
+五维变量使用 `init_time × statistic × lead_time × y × x`，数据类型为 `float32`。`init_time`、`lead_time`、`y` 和 `x` 沿用上述 B8 编码和相应时间、纬度、经度单位。`x` 是 `[0, 360)` 内严格升序或降序的一维轴。`statistic` 是单位为 `1` 的一维 UTF-8 标签数组，使用 `vlen-utf8` 和 `zstd`，各标签必须非空白且唯一。
+
+数据块形状为 `[1, 1, 1, y, x]`，使用小端 `bytes` 和 `zstd`，可在两者之前配置 `scale_offset`。解码按 `encoded / scale + offset` 应用逆变换。读取变量数据前按固定快照清单预检所选压缩层大小，将结果缓冲、编码层和解码工作缓冲合并计入 128 MiB 预算。虚拟块授权见 [架构边界](../../ARCHITECTURE.md)。
+
 ## WKB 与多边形
 
 **决定**　Rust 校验标准二维 WKB，GEOS 3.14.1 C API 检查拓扑和执行 covers。预检字节序、类型 3/6、子面、计数与长度、闭环、尾随字节、有限坐标和经纬度边界。拒绝 EWKB、EMPTY、跨接缝和触极。每个几何工作线程持有自己的 GEOS 上下文，在同一线程内构建和销毁 prepared geometry，不跨异步挂起点共享裸指针。GEOSPreparedCovers_r 返回 2 必须报错。

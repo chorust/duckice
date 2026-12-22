@@ -1,4 +1,4 @@
-// DuckIce host layer: shared declarations for the C++ side of C ABI v1.
+// DuckIce host layer: shared declarations for the C++ side of the internal C ABI.
 //
 // Everything here lives inside the loadable extension. Nothing is exported
 // except the DuckDB extension entry point that registers the table functions.
@@ -93,7 +93,6 @@ public:
 	std::unique_ptr<BoundRequest> Copy() const;
 	bool Equals(const BoundRequest &other) const;
 	const DuckIceRequest &Abi() const { return request; }
-	DuckIceRequest &Mutate() { return request; }
 	void RebindPointers();
 
 	struct PointEntry {
@@ -113,6 +112,7 @@ public:
 	std::vector<std::string> variables;
 	std::vector<std::pair<std::string, std::string>> regions; // id, wkb
 	std::vector<PointEntry> points;
+	std::string statistic;
 
 private:
 	DuckIceRequest request;
@@ -152,7 +152,7 @@ bool IsInterrupted(duckdb::ClientContext &context);
 // Copies rows [start, start + count) of `batch` into `output` (DuckDB-owned
 // memory). Throws InternalException on malformed batch structures.
 void CopyBatchSegment(const DuckIceBatch &batch, duckdb::DataChunk &output, duckdb::idx_t start,
-                      duckdb::idx_t count);
+                      duckdb::idx_t count, const std::string &statistic);
 
 // `bind` fills return_types/names and returns a ScanBindData. The shared shell
 // supplies init_global/init_local/scan and the per-execution permission check.

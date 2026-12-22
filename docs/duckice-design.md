@@ -35,7 +35,8 @@ DuckIce 不设默认数据提供方或 STAC 目录。调用者可以直接传入
 | [GFS analysis](https://stac.dynamical.org/noaa-gfs-analysis/collection.json)、[IMERG](https://stac.dynamical.org/nasa-imerg-analysis-early/collection.json) | 下一批验证单 `time` 轴，建议 `start_time <= time < end_time`，映射到 `valid_time`，起报和时效留空 |
 | [GEFS](https://stac.dynamical.org/noaa-gefs-forecast-35-day/collection.json) 等额外维度 | 后续显式选择成员、层次或统计量并保留对应结果列。首版遇到额外轴报错，禁止默认取第一个成员 |
 | [HRRR](https://stac.dynamical.org/noaa-hrrr-forecast-48-hour/collection.json)、[ICON-EU](https://stac.dynamical.org/dwd-icon-eu-forecast-5-day-icosahedral/collection.json) | 投影网格需要坐标转换，非结构网格需要 mesh 拓扑与单元选择。分别验证后开放 |
-| [GFS virtual](https://stac.dynamical.org/noaa-gfs-forecast-virtual/collection.json)、[WeatherNext 2](https://stac.dynamical.org/google-weathernext2-forecast-operational-virtual/collection.json) | 外部引用、授权、GRIB 等解码器及 0–360° 经度域单独验证。首版禁用外部虚拟读取 |
+| [WeatherNext 3](https://stac.dynamical.org/google-weathernext3-forecast-15-day-0-1-degree-virtual/collection.json) | 15 天与 48 小时产品按 `statistic` 选取单个统计量。0.1° 含 10 米和 100 米风速，0.05° 仅含气温和露点。参见 [SQL 示例](../README.md#weathernext-3) |
+| [GFS virtual](https://stac.dynamical.org/noaa-gfs-forecast-virtual/collection.json)、[WeatherNext 2](https://stac.dynamical.org/google-weathernext2-forecast-operational-virtual/collection.json) | 未授权这些仓库的外部引用，需另行验证其解码器与访问方式 |
 
 ## 2. SQL 使用方式
 
@@ -124,7 +125,7 @@ GROUP BY ALL ORDER BY region_id, valid_time;
 
 OmO 的 `docs/spikes/dynamical-icechunk-duckdb-handoff.md` 已验证 Rust 读取、写入 Parquet 及 DuckDB 回读。扩展从该实验的 `icechunk 2.4.2`、`zarrs 0.23.14`、`zarrs_icechunk 0.7.1` 起步，独立锁定 Cargo 依赖。参考 [DuckDB 表函数 API](https://duckdb.org/docs/stable/clients/c/table_functions.html)、[Rust 模板固定版本](https://github.com/duckdb/extension-template-rs/blob/c517ec1d417cf4ed7a1d6e9925eecf7e53b001d9/Makefile) 和 [COPY](https://duckdb.org/docs/stable/sql/statements/copy.html)。模板目标与本机 CLI 有版本差异。几何判定优先评估 Rust 侧 WKB 和 GEOS，避免依赖 spatial 私有符号，打包和一致性仍需验证。
 
-- 绑定时检查参数和外部访问权限，执行时复核权限并解析仓库、快照、变量和坐标。只接受可验证的一维规则经纬度及 `init_time × lead_time × latitude × longitude` 布局。按快照数组判断，遇到不支持的维度或编解码器明确返回原因。网络设置有限超时，受控测量禁用重试，遵守 DuckDB 禁用外部访问的配置。
+- 绑定时检查参数和外部访问权限，执行时复核权限并解析仓库、快照、变量和坐标。支持一维经纬度的 `init_time × lead_time × latitude × longitude` 及 `init_time × statistic × lead_time × y × x` 布局。后者要求显式指定 `statistic`，在结果末尾增加同名列。经度从 `[0,360)` 转到 `[-180,180)`，点、矩形与区域选择保留原始网格索引。按快照数组判断，遇到不支持的维度或编解码器明确返回原因。网络设置有限超时，受控测量禁用重试，遵守 DuckDB 禁用外部访问的配置。
 - 先算每个区域的格点索引和归属，再合并所需逻辑块。避免为相距很远的区域读取整个联合矩形。单次扫描按仓库、快照、变量、块索引分派唯一任务，解码一次向多个区域分发。没有命中格点时不读变量数据块。
 - 样本逻辑块为 `[1,105,121,121]`，shard 为 `[1,210,726,726]`。单点全时效跨两个逻辑块。测量 shard 索引与 HTTP Range 请求，不能把两个块当作两次请求。验收需证明小窗口没有整片下载，重叠区域不会重复解码该块。
 - Tokio 任务通过有界队列向同步 DuckDB 回调交付数据块。限制并发、在途字节和掩膜内存，超预算提示缩小范围。取消、提前结束或读取失败时停止新请求，跟踪在途工作直至资源回收，网络失败不能伪装成缺测。首版依赖显式参数裁剪，普通 `WHERE` 和 `LIMIT` 不保证减少远程读取。

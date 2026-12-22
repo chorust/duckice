@@ -12,6 +12,7 @@ Generates a non-inline repository containing:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from pathlib import Path
@@ -45,12 +46,12 @@ def _new_repository(path, icechunk, zarr):
     return storage, session, zarr.open_group(store=session.store, mode="a")
 
 
-def _write_coordinates(group, np, codec, init_times, lead_times, latitudes, longitudes):
+def _write_coordinates(group, np, codec, init_times, lead_times, latitudes, longitudes, spatial=("latitude", "longitude")):
     for name, values, units, calendar in (
         ("init_time", np.asarray(init_times, dtype="int64"), "seconds since 1970-01-01", "proleptic_gregorian"),
         ("lead_time", np.asarray(lead_times, dtype="float64"), "seconds", None),
-        ("latitude", np.asarray(latitudes, dtype="float64"), "degree_north", None),
-        ("longitude", np.asarray(longitudes, dtype="float64"), "degree_east", None),
+        (spatial[0], np.asarray(latitudes, dtype="float64"), "degree_north", None),
+        (spatial[1], np.asarray(longitudes, dtype="float64"), "degree_east", None),
     ):
         attrs = {"units": units}
         if calendar is not None:
@@ -72,6 +73,44 @@ def _chunk_keys(storage) -> set[str]:
         k if k.startswith("chunks/") else f"chunks/{k.rsplit('/', 1)[-1]}"
         for k, _ in storage.list_objects(prefix="chunks")
     }
+
+
+def build_statistic_repository(path: Path, *, case: str = "standard") -> tuple[str, set[str]]:
+    """WN3 layer layout, with reordered labels so a hardcoded index gives wrong values."""
+    icechunk, zarr, np, BloscCodec = _libraries()
+    storage, session, group = _new_repository(path, icechunk, zarr)
+    b8 = [BloscCodec(cname="zstd", clevel=3, shuffle="shuffle", typesize=8)]
+    longitudes = [0, 1, 179, 180, 250, 359]
+    if case == "descending":
+        longitudes.reverse()
+    _write_coordinates(group, np, b8, INIT_TIMES[:1], [3600, 7200], [-1, 0, 1],
+                       longitudes, spatial=("y", "x"))
+    zstd = [zarr.codecs.ZstdCodec(level=0, checksum=False)]
+    missing_coordinate = case == "missing_statistic"
+    label_count = 1 if missing_coordinate else 3
+    labels = group.create_array("statistic", shape=(label_count,), chunks=(2,), dtype="str",
+                                dimension_names=("statistic",), attributes={"units": "1"}, compressors=zstd,
+                                fill_value="mean" if missing_coordinate else "")
+    if not missing_coordinate:
+        labels[:] = np.asarray(["p90", "mean", "p10"])
+    coordinates = _chunk_keys(storage)
+    shape = (1, label_count, 2, 3, 6)
+    values = np.arange(math.prod(shape), dtype="float32").reshape(shape)
+    values[0, 0, 1, 1, 4] = np.nan
+    if case == "descending":
+        values = values[..., ::-1]
+    for name, filters, units in (
+        ("wind_speed_100m", [], "m s-1"),
+        ("temperature_2m", [zarr.codecs.ScaleOffset(scale=2, offset=-10)], "degree_Celsius"),
+    ):
+        array = group.create_array(name, shape=shape, chunks=(1, 1, 1, 3, 6), dtype="float32",
+                                   dimension_names=("init_time", "statistic", "lead_time", "y", "x"),
+                                   filters=filters, compressors=zstd, fill_value=math.nan, attributes={"units": units})
+        array[:] = values
+        if case == "oversized_layer" and name == "temperature_2m":
+            oversized = zarr.core.buffer.default_buffer_prototype().buffer.from_bytes(bytes(8192))
+            asyncio.run(group.store.set(f"{name}/c/0/1/1/0/0", oversized))
+    return session.commit("statistical forecast layers"), _chunk_keys(storage) - coordinates
 
 
 def build_budget_repository(path: Path) -> tuple[str, list[str], set[str]]:
@@ -185,6 +224,13 @@ def build_multivar_repository(path: str | Path) -> dict[str, Any]:
     )
     pmsl_arr[:] = pmsl
     track("var:pressure_msl")
+
+    statistic = group.create_array(
+        "statistic", shape=SHAPE, dtype="float32", chunks=CHUNKS, compressors=codec4,
+        fill_value=math.nan, dimension_names=("init_time", "lead_time", "latitude", "longitude"),
+    )
+    statistic[0, 0, 2, 2] = 42.0
+    track("var:statistic")
 
     bad_5d = np.zeros((2, 8, 2, 5, 6), dtype="float32")
     bad_arr = group.create_array(

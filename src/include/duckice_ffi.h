@@ -46,6 +46,7 @@ typedef struct DuckIceRequest {
     uint64_t region_count;
     const DuckIcePoint *points;
     uint64_t point_count;
+    DuckIceBytes statistic; /* {NULL, 0} when omitted */
 } DuckIceRequest;
 
 typedef struct DuckIceColumn {
@@ -72,7 +73,7 @@ typedef struct DuckIceError {
 } DuckIceError;
 
 enum DuckIceAbiVersion {
-    DUCKICE_ABI_VERSION = 2,
+    DUCKICE_ABI_VERSION = 3,
 };
 
 enum DuckIceStatus {
@@ -128,6 +129,7 @@ enum DuckIceErrorCode {
 
 uint32_t duckice_validate_source(DuckIceBytes source, DuckIceBytes catalog);
 uint32_t duckice_validate_point_id(DuckIceBytes id);
+uint32_t duckice_validate_statistic(DuckIceBytes statistic);
 uint32_t duckice_validate_wide_variable_name(DuckIceBytes name);
 uint32_t duckice_runtime_create(DuckIceRuntime **out, DuckIceError **err);
 void duckice_runtime_destroy(DuckIceRuntime *runtime);
@@ -158,12 +160,13 @@ static_assert(alignof(DuckIcePoint) == 8, "DuckIcePoint alignment changed");
 static_assert(offsetof(DuckIcePoint, id) == 0, "DuckIcePoint.id offset changed");
 static_assert(offsetof(DuckIcePoint, latitude) == 16, "DuckIcePoint.latitude offset changed");
 static_assert(offsetof(DuckIcePoint, longitude) == 24, "DuckIcePoint.longitude offset changed");
-static_assert(sizeof(DuckIceRequest) == 184, "DuckIceRequest layout changed");
+static_assert(sizeof(DuckIceRequest) == 200, "DuckIceRequest layout changed");
 static_assert(alignof(DuckIceRequest) == 8, "DuckIceRequest alignment changed");
 static_assert(offsetof(DuckIceRequest, variables) == 80, "DuckIceRequest.variables offset changed");
 static_assert(offsetof(DuckIceRequest, init_us) == 96, "DuckIceRequest.init_us offset changed");
 static_assert(offsetof(DuckIceRequest, regions) == 152, "DuckIceRequest.regions offset changed");
 static_assert(offsetof(DuckIceRequest, points) == 168, "DuckIceRequest.points offset changed");
+static_assert(offsetof(DuckIceRequest, statistic) == 184, "DuckIceRequest.statistic offset changed");
 static_assert(sizeof(DuckIceColumn) == 56, "DuckIceColumn layout changed");
 static_assert(alignof(DuckIceColumn) == 8, "DuckIceColumn alignment changed");
 static_assert(sizeof(DuckIceBatch) == 24, "DuckIceBatch layout changed");

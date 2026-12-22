@@ -1,23 +1,20 @@
-//! Array layout validation for the first-release encoding matrix (T021).
-//!
-//! The reader only accepts the native four-dimensional regular lat/lon
-//! forecast layout recorded in `research.md`. Anything else is a `layout`
-//! error that names the array and the reason; there is no silent fallback to
-//! the first member of an extra dimension.
+//! Validate native forecasts and explicitly selected statistical forecast layers.
 
 use std::fmt;
 use std::sync::Arc;
 
 use serde_json::Value;
-use zarrs::array::data_type::{Float32DataType, Float64DataType, Int64DataType};
+use zarrs::array::data_type::{Float32DataType, Float64DataType, Int64DataType, StringDataType};
 use zarrs::array::{Array, DataType, FillValue};
 use zarrs::metadata::v3::MetadataV3;
 use zarrs::storage::AsyncReadableStorageTraits;
 
+use crate::reader::ReaderError;
 use crate::session::{redact, SessionError};
 
 /// Axis names in the order the reader expects them.
 pub const AXES: [&str; 4] = ["init_time", "lead_time", "latitude", "longitude"];
+pub(crate) const STAT_AXES: [&str; 5] = ["init_time", "statistic", "lead_time", "y", "x"];
 
 /// Errors raised while validating an array. All map to FFI code 6 (layout).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +73,7 @@ impl CodecDesc {
     }
 }
 
-/// A coordinate array validated for reading with a plain B8 layout.
+/// A validated numeric or UTF-8 coordinate array.
 pub struct CoordinateArray<S>
 where
     S: AsyncReadableStorageTraits + 'static,
@@ -91,6 +88,7 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoordinateKind {
     InitTime,
+    Statistic,
     LeadTime,
     Latitude,
     Longitude,
@@ -101,8 +99,9 @@ impl CoordinateKind {
         match name {
             "init_time" => Some(Self::InitTime),
             "lead_time" => Some(Self::LeadTime),
-            "latitude" => Some(Self::Latitude),
-            "longitude" => Some(Self::Longitude),
+            "latitude" | "y" => Some(Self::Latitude),
+            "longitude" | "x" => Some(Self::Longitude),
+            "statistic" => Some(Self::Statistic),
             _ => None,
         }
     }
@@ -111,15 +110,17 @@ impl CoordinateKind {
         match self {
             Self::InitTime => Some("seconds since 1970-01-01"),
             Self::LeadTime => Some("seconds"),
+            Self::Statistic => Some("1"),
             Self::Latitude => Some("degree_north"),
             Self::Longitude => Some("degree_east"),
         }
     }
 
-    /// The data type each coordinate must have (B8: 8-byte elements).
+    /// Numeric coordinates use eight-byte elements.
     fn expected_data_type(self) -> DataType {
         match self {
             Self::InitTime => DataType::new(Int64DataType),
+            Self::Statistic => DataType::new(StringDataType),
             Self::LeadTime | Self::Latitude | Self::Longitude => DataType::new(Float64DataType),
         }
     }
@@ -138,6 +139,7 @@ where
     /// `missing_value` attributes. `None` when only a Zarr storage default
     /// `fill_value` is present.
     pub missing_values: Vec<f32>,
+    pub(crate) layer: Option<crate::statistic::Layer>,
 }
 
 fn dimension_names(array: &Array<impl AsyncReadableStorageTraits>) -> Vec<String> {
@@ -161,6 +163,14 @@ fn codecs(array: &Array<impl AsyncReadableStorageTraits>) -> Vec<CodecDesc> {
 
 /// B8 coordinate layout: `bytes(little)` then `blosc(zstd, 3, shuffle, typesize 8)`.
 fn validate_coordinate_codecs(name: &str, codecs: &[CodecDesc]) -> Result<(), LayoutError> {
+    if name == "statistic" {
+        return match codecs {
+            [strings, compression] if strings.name == "vlen-utf8" && compression.name == "zstd" => {
+                Ok(())
+            }
+            _ => Err(LayoutError::new(name, "expected vlen-utf8 + zstd")),
+        };
+    }
     let ok = codecs.len() == 2
         && codecs[0].name == "bytes"
         && codecs[0]
@@ -221,9 +231,16 @@ where
     let kind = CoordinateKind::from_name(name)
         .ok_or_else(|| LayoutError::new(name, "not a coordinate array"))?;
     let path = format!("/{name}");
-    let array: Array<S> = Array::async_open(store, &path)
-        .await
-        .map_err(|error| LayoutError::new(name, format!("cannot open array: {error}")))?;
+    let array: Array<S> = Array::async_open(store, &path).await.map_err(|error| {
+        let hint = if name == "latitude"
+            && matches!(error, zarrs::array::ArrayCreateError::MissingMetadata)
+        {
+            "; forecasts with statistic/y/x axes require statistic := 'mean' or another statistic"
+        } else {
+            ""
+        };
+        LayoutError::new(name, format!("cannot open array: {error}{hint}"))
+    })?;
     if array.shape().len() != 1 {
         return Err(LayoutError::new(
             name,
@@ -342,8 +359,8 @@ fn validate_data_codecs(name: &str, codecs: &[CodecDesc]) -> Result<(), LayoutEr
 pub async fn open_data<S>(
     store: Arc<S>,
     name: &str,
-    coordinates: &[ArrayShape; 4],
-) -> Result<DataArray<S>, LayoutError>
+    coordinates: &[ArrayShape],
+) -> Result<DataArray<S>, ReaderError>
 where
     S: AsyncReadableStorageTraits + 'static,
 {
@@ -351,61 +368,51 @@ where
         || name.starts_with('/')
         || name.split('/').any(|part| part == ".." || part.is_empty())
     {
-        return Err(LayoutError::new(
-            name,
-            "variable must be a root-group array name",
-        ));
+        return Err(LayoutError::new(name, "variable must be a root-group array name").into());
     }
-    let path = format!("/{name}");
-    let array: Array<S> = Array::async_open(store, &path)
-        .await
-        .map_err(|error| LayoutError::new(name, format!("cannot open array: {error}")))?;
-    if array.shape().len() != 4 {
-        return Err(LayoutError::new(
-            name,
-            format!(
-                "variable must be four-dimensional, got shape {:?}",
-                array.shape()
-            ),
-        ));
-    }
+    let (array, layer, axes): (_, _, &[&str]) = if coordinates.len() == STAT_AXES.len() {
+        let (array, layer) = crate::statistic::open_layer(store, name).await?;
+        (array, Some(layer), &STAT_AXES)
+    } else {
+        let array = Array::async_open(store, &format!("/{name}"))
+            .await
+            .map_err(|error| LayoutError::new(name, format!("cannot open array: {error}")))?;
+        (array, None, &AXES)
+    };
     let names = dimension_names(&array);
-    if names
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-        != AXES
-    {
+    if names != axes || array.shape().len() != axes.len() || coordinates.len() != axes.len() {
         return Err(LayoutError::new(
             name,
-            format!("dimension names must be {AXES:?}, got {names:?}"),
-        ));
+            format!("dimension names must be {axes:?}, got {names:?}"),
+        )
+        .into());
     }
-    for (axis, coordinate) in AXES.iter().zip(coordinates) {
+    for ((axis, coordinate), &actual) in axes.iter().zip(coordinates).zip(array.shape()) {
         let expected = coordinate.shape[0];
-        let actual = array.shape()[AXES.iter().position(|a| a == axis).unwrap()];
         if expected != actual {
             return Err(LayoutError::new(
                 name,
                 format!("axis {axis} length {actual} does not match coordinate length {expected}"),
-            ));
+            )
+            .into());
         }
     }
     if array.data_type() != &DataType::new(Float32DataType) {
-        return Err(LayoutError::new(
-            name,
-            format!("unsupported data type {}", array.data_type()),
-        ));
+        return Err(
+            LayoutError::new(name, format!("unsupported data type {}", array.data_type())).into(),
+        );
     }
-    validate_data_codecs(name, &codecs(&array))?;
+    if layer.is_none() {
+        validate_data_codecs(name, &codecs(&array))?;
+    }
     for (attribute, identity) in [("scale_factor", 1.0), ("add_offset", 0.0)] {
         if let Some(value) = array.attributes().get(attribute) {
             if value.as_f64() != Some(identity) {
                 return Err(LayoutError::new(
                     name,
                     format!("non-identity {attribute} is unsupported"),
-                ));
+                )
+                .into());
             }
         }
     }
@@ -430,6 +437,7 @@ where
         shape,
         units,
         missing_values,
+        layer,
     })
 }
 

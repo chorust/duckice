@@ -18,6 +18,7 @@ pub mod reader;
 pub mod request;
 pub mod runtime;
 pub mod session;
+mod statistic;
 pub mod transport;
 pub mod wkb;
 

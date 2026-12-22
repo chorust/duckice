@@ -1,8 +1,8 @@
-# DuckIce 002 · C++ 与 Rust 的内部 C ABI v2
+# DuckIce · C++ 与 Rust 的内部 C ABI v3
 
 [SQL 契约](sql-interface.md) · [001 FFI 契约](../../001-read-icechunk/contracts/ffi-interface.md)
 
-`src/include/duckice_ffi.h` 与 `crates/duckice-ffi` 在同一扩展二进制内同步升级到 `DUCKICE_ABI_VERSION = 2`（不做向后兼容垫片，C++ 与 Rust 始终同步编译链接）。调用契约、句柄所有权、生命周期、取消与错误码（1–11）与 ABI v1 完全一致。
+`src/include/duckice_ffi.h` 与 `crates/duckice-ffi` 同步编译链接到同一扩展，使用 `DUCKICE_ABI_VERSION = 3`。v2 增加变量列表与站点列表，v3 在请求末尾增加统计量选择。调用契约、句柄所有权、生命周期、取消与错误码（1–11）沿用 ABI v1。
 
 ## 1. 数据布局变更
 
@@ -17,10 +17,12 @@ Request = { abi: u32, size: u32, op: u32, flags: u32,
             init_us: i64, min_sec: i64, max_sec: i64,
             xy: [f64; 4],
             regions: *const Region, region_count: u64,
-            points: *const Point, point_count: u64 }
+            points: *const Point, point_count: u64,
+            statistic: Bytes }
 ```
 
-- `abi = 2`，`size = sizeof(DuckIceRequest)`（64 位平台为 `184` 字节；两侧用 `static_assert` 与 Rust `const _: () = assert!(...)` 校验 `sizeof`、`alignof` 和关键字段偏移）。
+- `abi = 3`，`size = sizeof(DuckIceRequest)`（64 位平台为 `200` 字节）。C++ 与 Rust 均断言布局和关键字段偏移。
+- `statistic` 位于偏移 `184`，共 `16` 字节。省略时为 `{NULL, 0}`。仅操作 `3..=6` 可传入非空白 UTF-8 标签，按原字节保留。
 - `DuckIcePoint` 布局：`id`（offset 0, 16B）、`latitude`（offset 16, 8B）、`longitude`（offset 24, 8B），总计 32 字节。
 
 ### 操作码（`DuckIceOperation`）
@@ -49,18 +51,18 @@ Request = { abi: u32, size: u32, op: u32, flags: u32,
 
 ## 2. 借用复制与校验分工
 
-- C++ `BoundRequest` 持有 `std::vector<std::string> variables_storage`、`std::vector<DuckIceBytes> variables_abi`、`std::vector<std::string> point_ids_storage`、`std::vector<DuckIcePoint> points_abi`，并在 `RebindPointers()` 中刷新全部内部指针。
-- Rust `CopiedRequest` 在 `duckice_start` 返回前深拷贝 `variables` 与 `points`，不保留任何宿主指针；入口独立复核 `abi`、`size`、未知标志位、变量数（`1..=64`）、变量名合法性与大小写不敏感去重/列名冲突、站点数（`1..=4096`）、ID 长度与总量预算、ID 唯一性及经纬度范围，通过校验后才允许联网。
+- C++ `BoundRequest` 持有变量名、站点数据和统计量标签，并在 `RebindPointers()` 中刷新全部内部指针。
+- Rust `CopiedRequest` 在 `duckice_start` 返回前复制变量、站点和统计量输入。入口独立复核版本、大小、标志位、变量和站点约束、统计量标签及本次输出的列名冲突。校验通过后才允许联网。
 
 ## 3. 批次列布局
 
 `DuckIceColumn` 与 `DuckIceBatch` 类型枚举无需新增（宽表各变量列均使用 `DUCKICE_COLUMN_FLOAT = 4` + 各自独立 `validity` 位图；`point_id` 使用 `DUCKICE_COLUMN_VARCHAR = 5`；`requested_latitude`/`requested_longitude` 使用 `DUCKICE_COLUMN_DOUBLE = 3`）。
 
-C++ 通用 `CopyBatchSegment` 已按 `output.ColumnCount()` 与每列 `kind` 逐列复制，支持任意列数，只需确保 `batch.column_count == output.ColumnCount()` 且每列类型与 `return_types` 严格匹配：
+C++ `CopyBatchSegment` 核对列数，并按每列 `kind` 逐列复制。Rust 批次沿用以下列布局：
 
 - 单变量 + `OP_POINTS`：13 列（001 基础 10 列 + `point_id`, `requested_latitude`, `requested_longitude`）。
 - 宽表 + `OP_POINT`/`OP_BBOX`：`7 + N` 列（`repo_uri`, `snapshot_id`, `init_time`, `lead_time_sec`, `valid_time`, `latitude`, `longitude`, `var_0..var_{N-1}`）。
 - 宽表 + `OP_POINTS`：`10 + N` 列（上述 7 列 + `point_id`, `requested_latitude`, `requested_longitude` + `var_0..var_{N-1}`）。
 - 宽表 + `OP_REGIONS`：`8 + N` 列（上述 7 列 + `region_id` + `var_0..var_{N-1}`）。
 
-宽表每变量列共享同一 `rows` 长度，各列独立维护 `validity` 位图（无缺测时可置 `nullptr` 表示全有效）。
+宽表每变量列共享同一 `rows` 长度，各列独立维护 `validity` 位图（无缺测时可置 `nullptr` 表示全有效）。指定统计量时，`output.ColumnCount()` 为 `batch.column_count + 1`。Rust 在交付批次前按快照校验标签，C++ 用绑定的标签填充末尾的 `statistic VARCHAR` 常量列。省略标签时，批次与输出列数相等。

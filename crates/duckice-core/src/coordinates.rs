@@ -237,6 +237,8 @@ pub enum LayoutError {
 /// A request that does not match the source coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionError {
+    /// The requested ensemble statistic is absent from this snapshot.
+    StatisticNotFound,
     /// The requested UTC instant is absent from `init_time`.
     InitTimeNotFound,
     /// The lead-time bounds are negative, inverted or not from i64 seconds.
@@ -307,6 +309,9 @@ impl fmt::Display for CoordinateError {
                 }
             },
             Self::Selection(error) => match error {
+                SelectionError::StatisticNotFound => {
+                    "requested statistic is not present in the source axis"
+                }
                 SelectionError::InitTimeNotFound => {
                     "init_time instant is not present in the source axis"
                 }
@@ -584,6 +589,8 @@ pub(crate) struct ValidatedAxis<'a> {
     values: &'a [f64],
     axis: Axis,
     order: AxisOrder,
+    // Normalized [0,360) longitudes form two ordered runs in source order.
+    split: usize,
 }
 
 impl<'a> ValidatedAxis<'a> {
@@ -593,6 +600,66 @@ impl<'a> ValidatedAxis<'a> {
             values,
             axis,
             order,
+            split: values.len(),
+        })
+    }
+
+    pub(crate) fn from_x(values: &'a [f64]) -> Result<Self, CoordinateError> {
+        let first_negative = values.first().is_some_and(|&x| x < 0.0);
+        let Some(split) = values.iter().position(|&x| (x < 0.0) != first_negative) else {
+            return Self::new(values, Axis::Longitude);
+        };
+        let order = if first_negative {
+            AxisOrder::Descending
+        } else {
+            AxisOrder::Ascending
+        };
+        let invalid_order = || LayoutError::NotStrictlyMonotonic {
+            axis: Axis::Longitude,
+        };
+        let (first, second) = values.split_at(split);
+        for run in [first, second] {
+            let run_order = validate_longitude(run)?;
+            if run.len() > 1 && run_order != order {
+                return Err(invalid_order().into());
+            }
+        }
+        if (second[second.len() - 1] < 0.0) == first_negative {
+            return Err(invalid_order().into());
+        }
+        Ok(Self {
+            values,
+            axis: Axis::Longitude,
+            order,
+            split,
+        })
+    }
+
+    fn runs(self) -> impl Iterator<Item = (usize, Self)> + Clone + 'a {
+        let (first, second) = self.values.split_at(self.split);
+        [(0, first), (self.split, second)]
+            .into_iter()
+            .filter(|(_, run)| !run.is_empty())
+            .map(move |(offset, values)| {
+                (
+                    offset,
+                    Self {
+                        values,
+                        split: values.len(),
+                        ..self
+                    },
+                )
+            })
+    }
+
+    pub(crate) fn ranges(
+        self,
+        low: f64,
+        high: f64,
+    ) -> impl Iterator<Item = IndexRange> + Clone + 'a {
+        self.runs().filter_map(move |(offset, run)| {
+            let span = run.range(low, high)?;
+            IndexRange::new(offset + span.start(), offset + span.end())
         })
     }
 
@@ -606,7 +673,17 @@ impl<'a> ValidatedAxis<'a> {
 
     pub(crate) fn select(&self, value: f64, mode: MatchMode) -> Result<usize, CoordinateError> {
         validate_point_value(self.axis, value)?;
-        self.index_at(value, mode)
+        if self.split == self.values.len() {
+            return self.index_at(value, mode);
+        }
+        let distance = |i: usize| {
+            let d = (self.values[i] - value).abs();
+            d.min(360.0 - d)
+        };
+        self.runs()
+            .filter_map(|(offset, run)| run.index_at(value, mode).ok().map(|i| offset + i))
+            .min_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)))
+            .ok_or_else(|| SelectionError::PointNotFound { axis: self.axis }.into())
     }
 
     fn index_at(&self, value: f64, mode: MatchMode) -> Result<usize, CoordinateError> {

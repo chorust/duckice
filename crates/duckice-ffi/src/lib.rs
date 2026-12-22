@@ -1,9 +1,7 @@
-//! DuckIce internal C ABI v2 (`extern "C"`, `duckice_`-prefixed symbols),
+//! DuckIce internal C ABI (`extern "C"`, `duckice_`-prefixed symbols),
 //! consumed by the C++ DuckDB table-function layer.
 //!
-//! The ABI record layouts, ownership rules and error codes are specified in
-//! `specs/002-batch-points-multivariable/contracts/ffi-interface.md`; the mirrored C
-//! declarations live in `src/include/duckice_ffi.h`. This crate is built as a
+//! The mirrored C declarations live in `src/include/duckice_ffi.h`. This crate is built as a
 //! `staticlib` so the extension links it directly.
 //!
 //! * `abi` — record layouts, validation and the status/op/column constants.
@@ -19,8 +17,8 @@ mod execution;
 mod probes;
 mod read_ops;
 
-/// ABI version recorded in `specs/002-batch-points-multivariable/contracts/ffi-interface.md` (`abi=2`).
-pub const ABI_VERSION: u32 = 2;
+/// ABI version shared with `src/include/duckice_ffi.h`.
+pub const ABI_VERSION: u32 = abi::ABI_VERSION;
 
 /// Decode ABI text while borrowing the caller's buffer.
 ///
@@ -48,6 +46,16 @@ unsafe fn validate_selection_text(
 #[no_mangle]
 pub(crate) unsafe extern "C" fn duckice_validate_point_id(id: abi::Bytes) -> u32 {
     unsafe { validate_selection_text(id, validate_point_id) }
+}
+
+/// # Safety
+/// A non-empty statistic buffer must stay readable during this call.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn duckice_validate_statistic(statistic: abi::Bytes) -> u32 {
+    std::panic::catch_unwind(|| {
+        unsafe { abi::parse_statistic(&statistic) }.map_or(abi::ERROR_SELECTION, |_| 0)
+    })
+    .unwrap_or(abi::ERROR_INTERNAL)
 }
 
 /// # Safety

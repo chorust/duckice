@@ -229,10 +229,10 @@ void ValidateWideVariableName(const char *fn_name, std::string_view name) {
 
 enum class ReadSchema { PointOrBbox, Points, Regions };
 
-bool IsReservedWideColumn(std::string_view lower_name, ReadSchema schema) {
+bool IsReservedWideColumn(std::string_view lower_name, ReadSchema schema, bool has_statistic) {
 	static const std::unordered_set<std::string_view> base = {
 	    "repo_uri", "snapshot_id", "init_time", "lead_time_sec", "valid_time", "latitude", "longitude"};
-	if (base.count(lower_name) > 0) {
+	if (base.count(lower_name) > 0 || (has_statistic && lower_name == "statistic")) {
 		return true;
 	}
 	if (schema == ReadSchema::Points &&
@@ -249,6 +249,7 @@ struct SharedReadParams {
 	std::string source;
 	std::string catalog_url;
 	std::string snapshot_id;
+	std::string statistic;
 	std::string variable;
 	std::vector<std::string> variables;
 	bool wide = false;
@@ -263,6 +264,7 @@ SharedReadParams ParseSharedReadParams(const char *fn_name, const duckdb::TableF
 	SharedReadParams out;
 	out.source = duckdb::StringValue::Get(input.inputs[0]);
 
+	const auto *statistic = GetNamedParam(input, "statistic");
 	const duckdb::Value *var = GetNamedParam(input, "variable");
 	const duckdb::Value *vars = GetNamedParam(input, "variables");
 	if (var && vars) {
@@ -302,7 +304,7 @@ SharedReadParams ParseSharedReadParams(const char *fn_name, const duckdb::TableF
 			std::string name = duckdb::StringValue::Get(item);
 			ValidateWideVariableName(fn_name, name);
 			std::string lower = AsciiLower(name);
-			if (IsReservedWideColumn(lower, schema)) {
+			if (IsReservedWideColumn(lower, schema, statistic != nullptr)) {
 				throw duckdb::BinderException(std::string(fn_name) + " variable '" + name +
 				                              "' collides with a wide-table metadata column");
 			}
@@ -314,6 +316,17 @@ SharedReadParams ParseSharedReadParams(const char *fn_name, const duckdb::TableF
 		}
 		out.wide = true;
 		request.flags |= DUCKICE_FLAG_WIDE_VARIABLES;
+	}
+
+	if (statistic) {
+		if (statistic->IsNull()) {
+			throw duckdb::BinderException(std::string(fn_name) + ": explicit NULL is not allowed for statistic");
+		}
+		const auto &name = duckdb::StringValue::Get(*statistic);
+		if (duckice_validate_statistic(BorrowBytes(name)) != 0) {
+			throw duckdb::BinderException(std::string(fn_name) + " statistic must be non-blank");
+		}
+		out.statistic = name;
 	}
 
 	if (const duckdb::Value *snap = GetNamedParam(input, "snapshot_id")) {
@@ -408,6 +421,36 @@ void AppendWideVarSchema(duckdb::vector<duckdb::LogicalType> &return_types, Colu
 	for (const auto &var : variables) {
 		return_types.push_back(duckdb::LogicalType::FLOAT);
 		AppendColumnName(names, var);
+	}
+}
+
+void FinishReadBind(BoundRequest &bound, SharedReadParams &&shared, ReadSchema schema,
+                    duckdb::vector<duckdb::LogicalType> &return_types, ColumnNames &names) {
+	bound.source = std::move(shared.source);
+	bound.catalog_url = std::move(shared.catalog_url);
+	bound.snapshot_id = std::move(shared.snapshot_id);
+	bound.statistic = std::move(shared.statistic);
+	bound.variable = std::move(shared.variable);
+	bound.variables = std::move(shared.variables);
+	bound.RebindPointers();
+
+	if (shared.wide) {
+		AppendWideMetaSchema(return_types, names);
+	} else {
+		AppendBaseReadSchema(return_types, names);
+	}
+	if (schema == ReadSchema::Points) {
+		AppendPointMetaSchema(return_types, names);
+	} else if (schema == ReadSchema::Regions) {
+		return_types.push_back(duckdb::LogicalType::VARCHAR);
+		AppendColumnName(names, "region_id");
+	}
+	if (shared.wide) {
+		AppendWideVarSchema(return_types, names, bound.variables);
+	}
+	if (!bound.statistic.empty()) {
+		return_types.push_back(duckdb::LogicalType::VARCHAR);
+		AppendColumnName(names, "statistic");
 	}
 }
 
@@ -509,7 +552,7 @@ std::vector<BoundRequest::PointEntry> ParsePointsPreflight(const duckdb::Value &
 
 } // namespace
 
-// `read_icechunk(source, catalog_url := ?, snapshot_id := ?, variable := ? | variables := ?,
+// `read_icechunk(source, catalog_url := ?, snapshot_id := ?, statistic := ?, variable := ? | variables := ?,
 // init_time := , min_lead_hours := 0, lead_hours := , <point | bbox | points>, match := ?)`.
 //
 // Binding is offline: it validates parameter shapes first, then checks
@@ -570,26 +613,8 @@ static duckdb::unique_ptr<duckdb::FunctionData> ReadBind(duckdb::ClientContext &
 	RequireExternalAccess(context);
 
 	auto bound = std::make_unique<BoundRequest>(request);
-	bound->source = std::move(shared.source);
-	bound->catalog_url = std::move(shared.catalog_url);
-	bound->snapshot_id = std::move(shared.snapshot_id);
-	bound->variable = std::move(shared.variable);
-	bound->variables = std::move(shared.variables);
 	bound->points = std::move(parsed_points);
-	bound->RebindPointers();
-
-	if (shared.wide) {
-		AppendWideMetaSchema(return_types, names);
-		if (schema == ReadSchema::Points) {
-			AppendPointMetaSchema(return_types, names);
-		}
-		AppendWideVarSchema(return_types, names, bound->variables);
-	} else {
-		AppendBaseReadSchema(return_types, names);
-		if (schema == ReadSchema::Points) {
-			AppendPointMetaSchema(return_types, names);
-		}
-	}
+	FinishReadBind(*bound, std::move(shared), schema, return_types, names);
 	return duckdb::make_uniq<ScanBindData>(std::move(bound), "read_icechunk");
 }
 
@@ -719,11 +744,6 @@ static duckdb::unique_ptr<duckdb::FunctionData> RegionsBind(duckdb::ClientContex
 
 	// Only after full preflight and permission check, copy owned payloads.
 	auto bound = std::make_unique<BoundRequest>(request);
-	bound->source = std::move(shared.source);
-	bound->catalog_url = std::move(shared.catalog_url);
-	bound->snapshot_id = std::move(shared.snapshot_id);
-	bound->variable = std::move(shared.variable);
-	bound->variables = std::move(shared.variables);
 	bound->regions.reserve(entries.size());
 	for (const auto &entry : entries) {
 		const auto &fields = duckdb::StructValue::GetChildren(entry);
@@ -732,18 +752,7 @@ static duckdb::unique_ptr<duckdb::FunctionData> RegionsBind(duckdb::ClientContex
 		std::string wkb(raw.GetData(), raw.GetSize());
 		bound->regions.emplace_back(std::move(id), std::move(wkb));
 	}
-	bound->Mutate().op = DUCKICE_OP_REGIONS;
-	bound->RebindPointers();
-	if (shared.wide) {
-		AppendWideMetaSchema(return_types, names);
-		return_types.push_back(duckdb::LogicalType::VARCHAR);
-		AppendColumnName(names, "region_id");
-		AppendWideVarSchema(return_types, names, bound->variables);
-	} else {
-		AppendBaseReadSchema(return_types, names);
-		return_types.push_back(duckdb::LogicalType::VARCHAR);
-		AppendColumnName(names, "region_id");
-	}
+	FinishReadBind(*bound, std::move(shared), ReadSchema::Regions, return_types, names);
 	return duckdb::make_uniq<ScanBindData>(std::move(bound), "read_icechunk_regions");
 }
 
@@ -837,6 +846,7 @@ static void RegisterReadFunctions(duckdb::ExtensionLoader &loader) {
 
 	const ReadOptions shared = {{"catalog_url", LogicalType::VARCHAR},
 	                            {"snapshot_id", LogicalType::VARCHAR},
+	                            {"statistic", LogicalType::VARCHAR},
 	                            {"variable", LogicalType::VARCHAR},
 	                            {"variables", LogicalType::LIST(LogicalType::VARCHAR)},
 	                            {"init_time", LogicalType::TIMESTAMP_TZ},

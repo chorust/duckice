@@ -314,6 +314,23 @@ struct ReadRequestSpec {
     max_sec: i64,
 }
 
+impl ReadRequestSpec {
+    fn query<'a>(
+        &'a self,
+        selection: &'a MultiSelection,
+        statistic: Option<&'a str>,
+    ) -> MultiReadQuery<'a> {
+        MultiReadQuery {
+            variables: &self.variables,
+            statistic,
+            init_micros: self.init_us,
+            min_lead_sec: self.min_sec,
+            max_lead_sec: self.max_sec,
+            selection,
+        }
+    }
+}
+
 fn output_kind_for(op: u32) -> OutputKind {
     match op {
         OP_POINTS => OutputKind::Points,
@@ -354,9 +371,13 @@ fn request_parts(
                     .map_err(|_| ScanError::new(ERROR_SELECTION, "variable name is not UTF-8"))?,
             );
         }
-        VariableList::parse_wide(owned, output_kind_for(request.op))
-            .map_err(|e| ScanError::new(e.ffi_code(), e.to_string()))?
-            .into_strings()
+        VariableList::parse_wide(
+            owned,
+            output_kind_for(request.op),
+            request.statistic.is_some(),
+        )
+        .map_err(|e| ScanError::new(e.ffi_code(), e.to_string()))?
+        .into_strings()
     } else {
         // Single-variable reads keep the array-open validation and error class.
         vec![text(&request.variable, "variable")?]
@@ -454,18 +475,18 @@ struct RegionSelection {
 /// variables, layout, and time selection (zero variable chunks are read).
 async fn read_regions(
     source: &str,
-    version: &duckice_core::session::Version,
+    statistic: Option<&str>,
     execution: &duckice_core::transport::ExecutionContext,
     runtime_execution: &duckice_core::runtime::Execution,
     spec: &ReadRequestSpec,
     region: RegionSelection,
 ) -> Result<(ColumnarResult, ReadStats), ScanError> {
     use duckice_core::session::OpenRepository;
-    let repo = OpenRepository::open(source, version, execution)
+    let repo = OpenRepository::open(source, &spec.version, execution)
         .await
         .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
     let store = repo.store();
-    let axes = MultiReader::read_axes(&store)
+    let axes = MultiReader::read_axes(&store, statistic)
         .await
         .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
     let membership = {
@@ -510,13 +531,7 @@ async fn read_regions(
         membership,
         region_ids: region.ids,
     };
-    let query = MultiReadQuery {
-        variables: &spec.variables,
-        init_micros: spec.init_us,
-        min_lead_sec: spec.min_sec,
-        max_lead_sec: spec.max_sec,
-        selection: &selection,
-    };
+    let query = spec.query(&selection, statistic);
     let reader = MultiReader::plan_with_axes(&repo, store, &query, &axes)
         .await
         .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
@@ -610,11 +625,12 @@ pub(crate) fn start_read(
             }
             None => repo_url,
         };
+        let statistic = producer.request().statistic.as_deref();
         let (result, stats) = match selection {
             DecodedSelection::Regions(region) => {
                 read_regions(
                     &source,
-                    &spec.version,
+                    statistic,
                     &execution,
                     &runtime_execution,
                     &spec,
@@ -633,13 +649,7 @@ pub(crate) fn start_read(
                     }
                     DecodedSelection::Regions(_) => unreachable!(),
                 };
-                let query = MultiReadQuery {
-                    variables: &spec.variables,
-                    init_micros: spec.init_us,
-                    min_lead_sec: spec.min_sec,
-                    max_lead_sec: spec.max_sec,
-                    selection: &sel,
-                };
+                let query = spec.query(&sel, statistic);
                 read_multi(
                     &source,
                     &spec.version,

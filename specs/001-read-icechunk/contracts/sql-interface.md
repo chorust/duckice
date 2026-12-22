@@ -22,6 +22,7 @@ WHERE variable = 'temperature_2m';
 - icechunk_catalog 的唯一位置参数为必填 catalog_url VARCHAR。icechunk_variables 的位置参数为 collection_id VARCHAR，必填命名参数为 catalog_url VARCHAR。
 - 两个扫描函数的首个位置参数 source VARCHAR 可以是匿名 HTTPS 仓库根地址或集合 ID。前者禁止传 catalog_url，后者必须显式传 catalog_url。没有默认 URL、供应商或自动目录回退。禁止将其他 URI scheme 当作集合 ID。
 - 按根目录直接 child 的文档位置解析链接，匹配 Collection 实际 ID，跳过嵌套 Catalog。只读取 assets 中 type 为 application/x-icechunk 的直接 href，以集合文档为基准解析。仅 HTTPS 可用。按解析后的 URL 去重，保留尾斜杠。仅 alternate、item_assets 或 S3 不构成首版候选。不同文档同 ID 或多个不同仓库地址均视为歧义。浏览时报告原因，按 ID 扫描时拒绝打开。
+- WeatherNext 3 已发布仓库的尾斜杠别名规则见 [增量 SQL 契约](../../002-batch-points-multivariable/contracts/sql-interface.md)。
 - 目录结果按直接子集合返回。列依次为 catalog_url、collection_id、version、title、repo_uri、license、grid_hint、time_axes、status、reason。time_axes 为 VARCHAR[]，其他均为 VARCHAR。无法获取的描述字段留空。子链接不可访问时保留 collection_id 可为 NULL 的 unknown 行，在 reason 中标出脱敏链接及原因。
 - 变量结果列依次为 variable VARCHAR、dimensions VARCHAR[]、units VARCHAR、status VARCHAR、reason VARCHAR。从 cube:variables 的键、dimensions、unit 取值，单位缺失时 units 为 NULL。每个声明变量一行，缺少变量描述时返回一条 variable 为空的 unknown 行。目录和变量状态仅为提示。candidate 表示可进一步校验，unsupported 表示已知不兼容，unknown 表示信息不足或歧义。后两者携带原因。实际扫描按快照校验。
 

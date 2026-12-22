@@ -826,6 +826,9 @@ pub unsafe extern "C" fn duckice_start(
                 ERROR_SELECTION,
                 "nearest match is only supported with point or points",
             ),
+            AbiError::InvalidStatistic => {
+                ScanError::new(ERROR_SELECTION, "statistic must be a non-blank UTF-8 label")
+            }
             AbiError::InputLimit(message) => ScanError::new(ERROR_RESOURCE, message),
             _ => ScanError::internal(format!("invalid request: {error}")),
         })?;
@@ -1064,6 +1067,7 @@ mod tests {
             region_count: 0,
             points: ptr::null(),
             point_count: 0,
+            statistic: empty_bytes(),
         }
     }
 
@@ -1326,6 +1330,7 @@ mod tests {
 
         let mut source = b"icechunk-id\0retained".to_vec();
         let mut region_id = b"region-1".to_vec();
+        let mut statistic = *b"mean";
         let regions = [crate::abi::Region {
             id: Bytes {
                 ptr: region_id.as_ptr(),
@@ -1341,6 +1346,10 @@ mod tests {
                 ptr: source.as_ptr(),
                 len: source.len() as u64,
             },
+            statistic: Bytes {
+                ptr: statistic.as_ptr(),
+                len: statistic.len() as u64,
+            },
             op: crate::abi::OP_REGIONS,
             regions: regions.as_ptr(),
             region_count: regions.len() as u64,
@@ -1353,11 +1362,13 @@ mod tests {
         assert!(error.is_null());
         source.fill(0);
         region_id.fill(0);
+        statistic.fill(0);
 
         // SAFETY: The scan handle remains live and its request is owned Rust storage.
         let copied = &unsafe { &*scan }.inner.request;
         assert_eq!(copied.source, b"icechunk-id\0retained");
         assert_eq!(copied.regions[0].id, b"region-1");
+        assert_eq!(copied.statistic.as_deref(), Some("mean"));
         assert_eq!(copied.regions[0].wkb, b"\0\x01WKB");
         // SAFETY: Both handles are uniquely owned and no next call is active.
         unsafe { duckice_close(scan) };

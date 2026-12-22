@@ -1,5 +1,5 @@
 // DuckIce host layer: runtime handle, request ownership and error mapping for
-// the C++ side of C ABI v1.
+// the C++ side of the internal C ABI.
 
 #include "duckice_scan.hpp"
 
@@ -156,6 +156,9 @@ BoundRequest::BoundRequest(const DuckIceRequest &request_p) : BoundRequest() {
 		entry.longitude = pt.longitude;
 		points.push_back(std::move(entry));
 	}
+	if (request_p.statistic.len > 0 && request_p.statistic.ptr) {
+		statistic.assign(reinterpret_cast<const char *>(request_p.statistic.ptr), request_p.statistic.len);
+	}
 	request = request_p;
 	RebindPointers();
 }
@@ -172,6 +175,7 @@ BoundRequest &BoundRequest::operator=(BoundRequest &&other) noexcept {
 	variables = std::move(other.variables);
 	regions = std::move(other.regions);
 	points = std::move(other.points);
+	statistic = std::move(other.statistic);
 	request = other.request;
 	RebindPointers();
 	return *this;
@@ -184,6 +188,7 @@ void BoundRequest::RebindPointers() {
 	AssignBytes(request.catalog_url, catalog_url);
 	AssignBytes(request.snapshot_id, snapshot_id);
 	AssignBytes(request.variable, variable);
+	AssignBytes(request.statistic, statistic);
 	variable_records.clear();
 	variable_records.reserve(variables.size());
 	for (auto &name : variables) {
@@ -236,7 +241,7 @@ bool BoundRequest::Equals(const BoundRequest &other) const {
 	}
 	return source == other.source && catalog_url == other.catalog_url && snapshot_id == other.snapshot_id &&
 	       variable == other.variable && variables == other.variables && regions == other.regions &&
-	       points == other.points;
+	       points == other.points && statistic == other.statistic;
 }
 
 //===----------------------------------------------------------------------===//

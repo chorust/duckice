@@ -540,6 +540,22 @@ fn collection_entry(
         }
     }
 
+    // Dynamical publishes both forms of the same WN3 repository. Preserve a
+    // lone URL verbatim and treat all other distinct URLs as ambiguous.
+    if candidates.len() == 2 {
+        let alias = candidates
+            .iter()
+            .find(|url| {
+                url.strip_suffix('/').is_some_and(|base| {
+                    crate::session::is_wn3_repository(base) && candidates.contains(base)
+                })
+            })
+            .cloned();
+        if let Some(alias) = alias {
+            candidates.remove(&alias);
+        }
+    }
+
     let (repo_uri, status, reason) = match candidates.len() {
         0 => (
             None,
@@ -923,6 +939,30 @@ mod tests {
         let requests = fake.requests();
         assert_eq!(requests.iter().filter(|url| *url == child_url).count(), 1);
         assert!(!requests.iter().any(|url| url.ends_with("never.json")));
+    }
+
+    #[test]
+    fn published_wn3_directory_aliases_are_the_only_slash_variants_merged() {
+        let url = Url::parse("https://stac.example/collection.json").unwrap();
+        let resolve = |a: &str, b: &str| {
+            collection_entry(
+                url.as_str(),
+                &url,
+                collection(
+                    "layers",
+                    json!({
+                        "icechunk": asset(a), "icechunk-https": asset(b)
+                    }),
+                ),
+            )
+            .unwrap()
+            .unwrap()
+            .repo_uri
+        };
+        let wn3 = "https://google-weathernext3.r2.dynamical.org/google-weathernext3-forecast-15-day-0-1-degree-virtual/v0.2.0.icechunk";
+        assert_eq!(resolve(&format!("{wn3}/"), wn3).as_deref(), Some(wn3));
+        assert_eq!(resolve("data.icechunk/", "data.icechunk"), None);
+        assert_eq!(resolve(&format!("{wn3}/"), &format!("{wn3}?v=1")), None);
     }
 
     #[tokio::test]

@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "test" / "fixtures"))
 from https_server import HttpsServer  # noqa: E402
-from multivar_forecast import build_budget_repository, build_multivar_repository  # noqa: E402
+from multivar_forecast import build_budget_repository, build_multivar_repository, build_statistic_repository  # noqa: E402
 
 EXT = os.environ.get("DUCKICE_TEST_EXTENSION") or os.environ.get("DUCKICE_EXTENSION") or str(ROOT / "build/test/duckice.duckdb_extension")
 CLI = os.environ.get("DUCKDB_BIN", "duckdb")
@@ -258,6 +258,78 @@ def verify_cancellation(server, source, snapshot, init, categories):
         check("same connection is reusable after wide batch cancellation", conn.execute("SELECT 1").fetchone() == (1,))
 
 
+def verify_statistics(path: Path, init: str) -> None:
+    snapshot, data_keys = build_statistic_repository(path)
+    objects = {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+    with HttpsServer(objects) as server:
+        os.environ["ICECHUNK_TLS_CA_FILE"] = str(server.ca_certificate_path)
+        base = f"'{server.base_url}/objects', snapshot_id := '{snapshot}', init_time := {init}"
+        wind = f"{base}, variable := 'wind_speed_100m', lead_hours := 1"
+        point = "latitude := 0, longitude := -110"
+        for selector in ("NULL", "' '"):
+            err = run_expect_error(f"SELECT * FROM read_icechunk({wind}, {point}, statistic := {selector});")
+            check(f"invalid statistic {selector} rejected offline", "statistic" in err.lower() and not server.logs, err)
+        err = run_expect_error(f"SELECT * FROM read_icechunk({base}, variables := ['StAtIsTiC'], "
+                               f"lead_hours := 1, {point}, statistic := 'mean');")
+        check("statistic column collision rejected offline", "statistic" in err.lower() and not server.logs, err)
+        for suffix in ("", ", statistic := 'absent'"):
+            err = run_expect_error(f"SELECT * FROM read_icechunk({wind}, {point}{suffix});")
+            check("requires a matching statistic before variable reads", "statistic" in err.lower()
+                  and not any(log.object_name in data_keys for log in server.logs), err)
+        rows, _ = run_sql(f"PREPARE w AS SELECT statistic, longitude, lead_time_sec, value, units FROM "
+                          f"read_icechunk({wind}, {point}, statistic := 'mean'); EXECUTE w;")
+        check("statistic resolved by label and source column", rows == ["mean,-110.0,3600,46.0,m s-1"], str(rows))
+        rows, stderr = run_sql(
+            "SELECT point_id, statistic, lead_time_sec, coalesce(wind_speed_100m::VARCHAR, 'missing'), "
+            "coalesce(temperature_2m::VARCHAR, 'missing') FROM read_icechunk("
+            f"{base}, variables := ['wind_speed_100m', 'temperature_2m'], statistic := 'p90', lead_hours := 2, "
+            "points := [struct_pack(id := 'a', latitude := 0, longitude := -110.1), "
+            "struct_pack(id := 'b', latitude := 0, longitude := -0.5)]) ORDER BY point_id, lead_time_sec;"
+        )
+        check("wide statistics share layers, apply scale_offset, preserve missing and break ties by source index",
+              rows == ["a,p90,3600,10.0,10.0", "a,p90,7200,missing,missing", "b,p90,3600,6.0,6.0", "b,p90,7200,24.0,24.0"]
+              and parse_stats(stderr)["decoded_chunks"] == 4, str(rows))
+        ring = polygon_wkb([(-1, -0.5), (1, -0.5), (1, 0.5), (-1, 0.5)])
+        for fn, area in (
+            ("read_icechunk", "bbox := [-1, 0, 1, 0]"),
+            ("read_icechunk_regions", "region_crs := 'grid_lonlat', regions := "
+             f"[struct_pack(id := 'greenwich', wkb := from_hex('{ring.hex()}'))]"),
+        ):
+            rows, _ = run_sql(f"SELECT statistic, longitude, value FROM {fn}({wind}, statistic := 'p10', {area}) "
+                              "ORDER BY longitude;")
+            check(f"{fn} selects both sides of Greenwich once", rows == [
+                "p10,-1.0,83.0", "p10,0.0,78.0", "p10,1.0,79.0"], str(rows))
+
+
+def verify_statistic_edge_cases(path: Path, init: str) -> None:
+    for case in ("missing_statistic", "oversized_layer", "descending"):
+        repo = path / case
+        snapshot, data_keys = build_statistic_repository(repo, case=case)
+        objects = {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+        with HttpsServer(objects) as server:
+            os.environ["ICECHUNK_TLS_CA_FILE"] = str(server.ca_certificate_path)
+            base = f"'{server.base_url}/objects', snapshot_id := '{snapshot}', init_time := {init}, statistic := 'mean'"
+            point = "latitude := 0, longitude := -110"
+            if case == "missing_statistic":
+                err = run_expect_error(f"SELECT * FROM read_icechunk({base}, variable := 'wind_speed_100m', lead_hours := 1, {point});")
+                check("missing statistic coordinate rejects fill before variable reads",
+                      "missing coordinate chunk" in err and not any(log.object_name in data_keys for log in server.logs), err)
+            elif case == "oversized_layer":
+                variables = "variables := ['wind_speed_100m', 'temperature_2m']"
+                err = run_expect_error(f"SELECT * FROM read_icechunk({base}, {variables}, lead_hours := 2, {point});")
+                check("oversized later layer prevents all variable requests",
+                      "Out of Range" in err and "oversized compressed layer" in err
+                      and not any(log.object_name in data_keys for log in server.logs), err)
+            else:
+                wind = f"{base}, variable := 'wind_speed_100m', lead_hours := 1"
+                exact, _ = run_sql(f"SELECT longitude, value FROM read_icechunk({wind}, {point});")
+                nearest, _ = run_sql(f"SELECT longitude, value FROM read_icechunk({wind}, latitude := 0, longitude := -0.5, match := 'nearest');")
+                bbox, _ = run_sql(f"SELECT longitude, value FROM read_icechunk({wind}, bbox := [-1, 0, 1, 0]) ORDER BY longitude;")
+                check("descending x preserves original indexes for exact, nearest and bbox queries",
+                      exact == ["-110.0,46.0"] and nearest == ["-1.0,47.0"]
+                      and bbox == ["-1.0,47.0", "0.0,42.0", "1.0,43.0"], str((exact, nearest, bbox)))
+
+
 def main() -> int:
     if not Path(EXT).is_file():
         raise Failure(f"extension missing: {EXT}")
@@ -445,10 +517,17 @@ def main() -> int:
             check(f"{function} spatial miss sends zero variable GETs",
                   not any(log.method == "GET" and categories.get(log.object_name, "").startswith("var:") for log in server.logs))
 
+        stats, _ = run_sql(f"SELECT statistic FROM read_icechunk('{source}', snapshot_id := '{snapshot}', "
+                           f"init_time := {init}, lead_hours := 0, latitude := 0, longitude := 0, "
+                           "variables := ['statistic']);")
+        check("four-dimensional wide scans allow a data variable named statistic", stats == ["42.0"], str(stats))
+
         verify_wide_modes(server, repo_dir, snapshot, init, categories)
         verify_cancellation(server, source, snapshot, init, categories)
 
     verify_budget(temp / "budget", init)
+    verify_statistics(temp / "statistics", init)
+    verify_statistic_edge_cases(temp / "statistic-edge-cases", init)
     print("[RESULT] batch_multivar PASSED")
     return 0
 

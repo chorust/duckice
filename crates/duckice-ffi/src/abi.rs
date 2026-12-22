@@ -1,4 +1,4 @@
-//! C-compatible records and validation helpers for internal ABI v2.
+//! C-compatible records and validation helpers for the internal ABI.
 
 use std::fmt;
 use std::mem::{align_of, offset_of, size_of};
@@ -8,7 +8,7 @@ use duckice_core::request::{
     MAX_POINTS, MAX_VARIABLES, PER_POINT_MAX_ID_BYTES, PER_SCAN_MAX_POINT_ID_BYTES,
 };
 
-pub(crate) const ABI_VERSION: u32 = 2;
+pub(crate) const ABI_VERSION: u32 = 3;
 pub(crate) const STATUS_OK: u32 = 0;
 pub(crate) const STATUS_PENDING: u32 = 1;
 pub(crate) const STATUS_BATCH: u32 = 2;
@@ -90,6 +90,17 @@ impl Bytes {
     }
 }
 
+/// Validate the supplied label without changing how it matches the coordinate.
+///
+/// # Safety
+/// Non-empty bytes must stay readable while the label is borrowed.
+pub(crate) unsafe fn parse_statistic(bytes: &Bytes) -> Result<&str, AbiError> {
+    std::str::from_utf8(unsafe { bytes.as_slice()? })
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or(AbiError::InvalidStatistic)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Region {
@@ -126,6 +137,7 @@ pub(crate) struct Request {
     pub(crate) region_count: u64,
     pub(crate) points: *const Point,
     pub(crate) point_count: u64,
+    pub(crate) statistic: Bytes,
 }
 
 impl Request {
@@ -184,6 +196,9 @@ impl Request {
         if !is_read_op && self.flags & FLAG_EXPLICIT_SNAPSHOT != 0 {
             return Err(AbiError::UnexpectedSnapshotFlag);
         }
+        if !is_read_op && self.statistic.len != 0 {
+            return Err(AbiError::InvalidStatistic);
+        }
         if !is_read_op && self.flags & FLAG_WIDE_VARIABLES != 0 {
             return Err(AbiError::InvalidVariables);
         }
@@ -239,6 +254,11 @@ impl Request {
                     "total point id bytes exceed per-scan 4 MiB limit",
                 ))?;
         }
+        let statistic = if self.statistic.ptr.is_null() && self.statistic.len == 0 {
+            None
+        } else {
+            Some(unsafe { parse_statistic(&self.statistic)? }.to_owned())
+        };
         let source = unsafe { self.source.copy_to_vec()? };
         let catalog_url = unsafe { self.catalog_url.copy_to_vec()? };
         let snapshot_id = unsafe { self.snapshot_id.copy_to_vec()? };
@@ -284,6 +304,7 @@ impl Request {
             xy: self.xy,
             regions,
             points: copied_points,
+            statistic,
         })
     }
 }
@@ -316,6 +337,7 @@ pub(crate) struct CopiedRequest {
     pub(crate) xy: [f64; 4],
     pub(crate) regions: Vec<CopiedRegion>,
     pub(crate) points: Vec<CopiedPoint>,
+    pub(crate) statistic: Option<String>,
 }
 
 #[repr(C)]
@@ -493,6 +515,7 @@ pub(crate) enum AbiError {
     UnexpectedPoints,
     UnexpectedSnapshotFlag,
     UnexpectedMatchFlag,
+    InvalidStatistic,
     InvalidVariables,
     InputLimit(&'static str),
     NonZeroReserved,
@@ -532,12 +555,13 @@ const _: () = {
     assert!(offset_of!(Point, id) == 0);
     assert!(offset_of!(Point, latitude) == 16);
     assert!(offset_of!(Point, longitude) == 24);
-    assert!(size_of::<Request>() == 184);
+    assert!(size_of::<Request>() == 200);
     assert!(align_of::<Request>() == 8);
     assert!(offset_of!(Request, variables) == 80);
     assert!(offset_of!(Request, init_us) == 96);
     assert!(offset_of!(Request, regions) == 152);
     assert!(offset_of!(Request, points) == 168);
+    assert!(offset_of!(Request, statistic) == 184);
     assert!(size_of::<Column>() == 56);
     assert!(align_of::<Column>() == 8);
     assert!(size_of::<Batch>() == 24);
@@ -578,6 +602,7 @@ mod tests {
             region_count: 0,
             points: ptr::null(),
             point_count: 0,
+            statistic: empty_bytes(),
         }
     }
 
@@ -644,6 +669,31 @@ mod tests {
         assert_eq!(copied.points[0].id, b"st-1");
         assert_eq!(copied.points[0].latitude, 34.25);
         assert_eq!(copied.points[0].longitude, 108.95);
+    }
+
+    #[test]
+    fn statistic_distinguishes_omission_from_invalid_labels() {
+        let mut request = valid_request();
+        assert!(unsafe { request.copy_inputs() }
+            .unwrap()
+            .statistic
+            .is_none());
+        for label in [b"".as_slice(), b" \t", "\u{2003}".as_bytes(), b"\xff"] {
+            request.statistic = Bytes {
+                ptr: label.as_ptr(),
+                len: label.len() as u64,
+            };
+            assert_eq!(
+                unsafe { request.copy_inputs() },
+                Err(AbiError::InvalidStatistic)
+            );
+        }
+        request.op = OP_CATALOG;
+        request.statistic = Bytes {
+            ptr: b"mean".as_ptr(),
+            len: 4,
+        };
+        assert_eq!(request.validate_header(), Err(AbiError::InvalidStatistic));
     }
 
     #[test]

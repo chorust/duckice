@@ -2,22 +2,25 @@
 //!
 //! Every scan opens its own session: the version (explicit snapshot or the
 //! `main` tip) is resolved exactly once per execution and the resolved
-//! snapshot id is kept for the output rows. Manifest preloading and virtual
-//! references are disabled so that no request leaves the instrumented
-//! transport and no detached task survives the scan.
+//! snapshot id is kept for the output rows. Manifest preloading stays off.
+//! Only the public WeatherNext 3 repositories may resolve virtual references,
+//! through the same instrumented transport as their metadata.
 
 use std::fmt;
 use std::sync::Arc;
 
-use icechunk::config::RepositoryConfig;
+use icechunk::config::{Credentials, ObjectStoreConfig, RepositoryConfig};
 use icechunk::format::{IcechunkFormatErrorKind, SnapshotId};
 use icechunk::refs::RefErrorKind;
 use icechunk::repository::{Repository, RepositoryError, RepositoryErrorKind, VersionInfo};
 use icechunk::session::Session;
 use icechunk::storage::{Storage, StorageErrorKind};
+use icechunk::virtual_chunks::VirtualChunkContainer;
 use zarrs_icechunk::AsyncIcechunkStore;
 
-use crate::transport::{new_https_storage, ExecutionContext, TransportError};
+use crate::transport::{
+    configure_wn3_chunks, new_https_storage, ExecutionContext, TransportError, WN3_CHUNK_PREFIX,
+};
 
 /// Errors raised while opening or reading a repository. Codes follow the FFI
 /// contract: 4 transport, 5 snapshot, 6 layout, 11 internal.
@@ -162,13 +165,30 @@ impl fmt::Debug for OpenRepository {
     }
 }
 
+// Match the published HTTPS assets verbatim. A different path on the same
+// bucket, a signed URL, or an unrelated catalog entry grants no access.
+pub(crate) fn is_wn3_repository(uri: &str) -> bool {
+    matches!(
+        uri.strip_prefix("https://google-weathernext3.r2.dynamical.org/"),
+        Some(
+            "google-weathernext3-forecast-15-day-0-1-degree-virtual/v0.2.0.icechunk"
+                | "google-weathernext3-forecast-15-day-0-05-degree-virtual/v0.2.0.icechunk"
+                | "google-weathernext3-forecast-48-hour-0-1-degree-virtual/v0.1.0.icechunk"
+                | "google-weathernext3-forecast-48-hour-0-05-degree-virtual/v0.1.0.icechunk"
+        )
+    )
+}
+
 /// Configuration layered on top of the persisted repository config.
-fn duckice_repository_config() -> RepositoryConfig {
+fn duckice_repository_config(wn3: bool) -> Result<RepositoryConfig, SessionError> {
     // Preloading spawns detached tasks that outlive the handle; the plan
     // requires every request to be visible to the transport and cancelled
     // with the scan, so it stays off (`max_total_refs = 0` returns early
     // before any task is spawned in `Repository::preload_manifests`).
-    RepositoryConfig {
+    let mut config = RepositoryConfig {
+        // Some(empty) replaces persisted containers, including named aliases,
+        // headers and HTTP client options. None would inherit them.
+        virtual_chunk_containers: Some(Default::default()),
         manifest: Some(icechunk::config::ManifestConfig {
             preload: Some(icechunk::config::ManifestPreloadConfig {
                 max_total_refs: Some(0),
@@ -177,7 +197,16 @@ fn duckice_repository_config() -> RepositoryConfig {
             ..Default::default()
         }),
         ..Default::default()
+    };
+    if wn3 {
+        VirtualChunkContainer::new(
+            WN3_CHUNK_PREFIX.to_owned(),
+            ObjectStoreConfig::Http(Default::default()),
+        )
+        .and_then(|container| config.set_virtual_chunk_container(container))
+        .map_err(SessionError::Internal)?;
     }
+    Ok(config)
 }
 
 impl OpenRepository {
@@ -196,13 +225,24 @@ impl OpenRepository {
                     .map_err(|_| SessionError::Snapshot("invalid snapshot id".to_owned()))?,
             ),
         };
-        let storage = new_https_storage(repo_uri, execution)?;
+        let base = repo_uri.strip_suffix('/').unwrap_or(repo_uri);
+        let wn3 = is_wn3_repository(base);
+        let storage = new_https_storage(if wn3 { base } else { repo_uri }, execution)?;
         let storage: Arc<dyn Storage + Send + Sync> = Arc::new(storage);
-        let repository: Repository = Repository::open(storage)
-            .config(duckice_repository_config())
+        let mut builder = Repository::open(storage).config(duckice_repository_config(wn3)?);
+        if wn3 {
+            builder = builder.authorize_virtual_chunk_access(std::collections::HashMap::from([(
+                WN3_CHUNK_PREFIX.to_owned(),
+                Some(Credentials::HttpAccess),
+            )]));
+        }
+        let mut repository = builder
             .execute()
             .await
             .map_err(|error| classify(&error, "opening repository"))?;
+        if wn3 {
+            configure_wn3_chunks(&mut repository, execution)?;
+        }
         let session = repository
             .readonly_session(&version_info)
             .await
@@ -240,6 +280,54 @@ impl OpenRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_access_is_bound_to_published_wn3_assets() {
+        let origin = "https://google-weathernext3.r2.dynamical.org";
+        let path = "google-weathernext3-forecast-15-day-0-1-degree-virtual/v0.2.0.icechunk";
+        assert!(is_wn3_repository(&format!("{origin}/{path}")));
+        for uri in [
+            format!("{origin}.example/{path}"),
+            format!("{origin}@example.org/{path}"),
+            format!("{origin}:4430/{path}"),
+            format!("{origin}/other/{path}"),
+            format!("{origin}/{path}/other"),
+            format!("{origin}/{path}?token=secret"),
+            format!("{origin}/{path}#fragment"),
+        ] {
+            assert!(!is_wn3_repository(&uri), "{uri}");
+        }
+    }
+
+    #[test]
+    fn persisted_virtual_hosts_headers_and_aliases_are_never_inherited() {
+        let mut persisted = RepositoryConfig::default();
+        for (name, prefix) in [
+            ("other", "https://other.test/"),
+            ("alias", WN3_CHUNK_PREFIX),
+        ] {
+            let mut http = icechunk::config::HttpConfig::default();
+            http.headers.insert("authorization".into(), "secret".into());
+            http.opts.insert("allow_http".into(), "true".into());
+            persisted
+                .set_virtual_chunk_container(
+                    VirtualChunkContainer::new_named(
+                        name.into(),
+                        prefix.into(),
+                        ObjectStoreConfig::Http(http),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let ordinary = persisted.merge(duckice_repository_config(false).unwrap());
+        assert_eq!(ordinary.virtual_chunk_containers().count(), 0);
+        let wn3 = persisted.merge(duckice_repository_config(true).unwrap());
+        assert_eq!(wn3.virtual_chunk_containers().count(), 1);
+        let container = wn3.get_virtual_chunk_container(WN3_CHUNK_PREFIX).unwrap();
+        assert_eq!(container.name(), None);
+        assert_eq!(container.store, ObjectStoreConfig::Http(Default::default()));
+    }
 
     #[test]
     fn redact_strips_paths_queries_and_credentials() {
