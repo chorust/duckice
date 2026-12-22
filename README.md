@@ -12,11 +12,11 @@ DuckIce is a read-only DuckDB extension for querying versioned Icechunk forecast
 
 The release workflow builds separate Linux ARM64 binaries for DuckDB v1.5.4, v1.5.5, v1.5.6 and v2.0.0. Each binary is built against the corresponding DuckDB source and tested with the matching official CLI and signed Spatial extension. The release job requires every version to pass offline regression and all configured public GFS benchmarks before publishing the ZIP and gzip packages, `manifest.json`, and `SHA256SUMS`.
 
-Choose the package whose DuckDB version matches `duckdb --version`. The `v0.1.2` release includes Linux ARM64 packages for DuckDB v1.5.4, v1.5.5, v1.5.6 and v2.0.0 and can be loaded as follows (example for v2.0.0). [GitHub Releases](https://github.com/chorust/duckice/releases)
+[DuckIce v0.3.0](https://github.com/chorust/duckice/releases/tag/v0.3.0) adds [WeatherNext 3 forecasts](#weathernext-3). On Linux ARM64, download `SHA256SUMS` and the ZIP whose DuckDB version matches `duckdb --version`. For DuckDB v2.0.0, run the following commands from the download directory.
 
 ```sh
 sha256sum --ignore-missing --check SHA256SUMS
-unzip duckice-v0.1.2-duckdb-v2.0.0-linux_arm64.zip
+unzip duckice-v0.3.0-duckdb-v2.0.0-linux_arm64.zip
 duckdb -unsigned -c "LOAD './duckice.duckdb_extension';"
 ```
 
