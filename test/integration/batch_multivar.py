@@ -288,7 +288,36 @@ def verify_statistics(path: Path, init: str) -> None:
         )
         check("wide statistics share layers, apply scale_offset, preserve missing and break ties by source index",
               rows == ["a,p90,3600,10.0,10.0", "a,p90,7200,missing,missing", "b,p90,3600,6.0,6.0", "b,p90,7200,24.0,24.0"]
-              and parse_stats(stderr)["decoded_chunks"] == 4, str(rows))
+              and parse_stats(stderr)["decoded_chunks"] == 4
+              and re.search(r"fetch_bytes=(\d+) fetch_us=(\d+) decode_us=(\d+)", stderr) is not None,
+              f"rows={rows} stderr={stderr[-300:]}")
+        for bad_timeout in ("NULL", "0", "86401"):
+            err = run_expect_error(
+                f"SELECT * FROM read_icechunk({wind}, {point}, statistic := 'mean', "
+                f"execution_timeout_sec := {bad_timeout});"
+            )
+            check(f"invalid execution_timeout_sec {bad_timeout} rejected offline",
+                  "execution_timeout_sec" in err.lower(), err)
+        server.reset_logs()
+        rows, _ = run_sql(
+            f"SELECT value FROM read_icechunk({wind}, {point}, statistic := 'mean', "
+            "execution_timeout_sec := 600);"
+        )
+        check("explicit execution_timeout_sec succeeds", rows == ["46.0"], str(rows))
+        path = next((log.path for log in server.logs if log.method == "GET" and log.object_name in data_keys), None)
+        check("statistical read reached a variable layer", path is not None)
+        barrier = server.hold_next_request(path)
+        started = time.monotonic()
+        try:
+            err = run_expect_error(
+                f"SELECT value FROM read_icechunk({wind}, {point}, statistic := 'mean', "
+                "execution_timeout_sec := 1);"
+            )
+            check("configured deadline interrupts a blocked statistical layer",
+                  barrier.wait_until_entered(0) and time.monotonic() - started < 4
+                  and "execution deadline elapsed" in err.lower(), err)
+        finally:
+            barrier.release()
         ring = polygon_wkb([(-1, -0.5), (1, -0.5), (1, 0.5), (-1, 0.5)])
         for fn, area in (
             ("read_icechunk", "bbox := [-1, 0, 1, 0]"),

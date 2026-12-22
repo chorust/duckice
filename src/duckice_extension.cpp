@@ -379,6 +379,18 @@ SharedReadParams ParseSharedReadParams(const char *fn_name, const duckdb::TableF
 		throw duckdb::InvalidInputException(std::string(fn_name) +
 		                                    " lead_hours must not be smaller than min_lead_hours");
 	}
+	if (const duckdb::Value *timeout = GetNamedParam(input, "execution_timeout_sec")) {
+		if (timeout->IsNull()) {
+			throw duckdb::BinderException(std::string(fn_name) +
+			                              ": explicit NULL is not allowed for execution_timeout_sec");
+		}
+		int64_t seconds = duckdb::BigIntValue::Get(timeout->DefaultCastAs(duckdb::LogicalType::BIGINT));
+		if (seconds <= 0 || seconds > 86400) {
+			throw duckdb::OutOfRangeException(std::string(fn_name) +
+			                                  " execution_timeout_sec must be between 1 and 86400");
+		}
+		request.execution_timeout_sec = static_cast<uint64_t>(seconds);
+	}
 	return out;
 }
 
@@ -852,7 +864,8 @@ static void RegisterReadFunctions(duckdb::ExtensionLoader &loader) {
 	                            {"variables", LogicalType::LIST(LogicalType::VARCHAR)},
 	                            {"init_time", LogicalType::TIMESTAMP_TZ},
 	                            {"min_lead_hours", LogicalType::ANY},
-	                            {"lead_hours", LogicalType::ANY}};
+	                            {"lead_hours", LogicalType::ANY},
+	                            {"execution_timeout_sec", LogicalType::BIGINT}};
 
 	auto read = MakeScanFunction("read_icechunk", {LogicalType::VARCHAR}, ReadBind);
 	auto point_type = LogicalType::STRUCT(

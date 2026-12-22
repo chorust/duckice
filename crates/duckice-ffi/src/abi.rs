@@ -8,7 +8,8 @@ use duckice_core::request::{
     MAX_POINTS, MAX_VARIABLES, PER_POINT_MAX_ID_BYTES, PER_SCAN_MAX_POINT_ID_BYTES,
 };
 
-pub(crate) const ABI_VERSION: u32 = 3;
+pub(crate) const ABI_VERSION: u32 = 4;
+pub(crate) const MAX_EXECUTION_TIMEOUT_SEC: u64 = 86_400;
 pub(crate) const STATUS_OK: u32 = 0;
 pub(crate) const STATUS_PENDING: u32 = 1;
 pub(crate) const STATUS_BATCH: u32 = 2;
@@ -138,6 +139,7 @@ pub(crate) struct Request {
     pub(crate) points: *const Point,
     pub(crate) point_count: u64,
     pub(crate) statistic: Bytes,
+    pub(crate) execution_timeout_sec: u64,
 }
 
 impl Request {
@@ -220,6 +222,16 @@ impl Request {
         if self.point_count > MAX_POINTS as u64 {
             return Err(AbiError::InputLimit(
                 "points list exceeds the maximum of 4096 entries",
+            ));
+        }
+        if !is_read_op && self.execution_timeout_sec != 0 {
+            return Err(AbiError::InputLimit(
+                "execution_timeout_sec is only supported on read operations",
+            ));
+        }
+        if self.execution_timeout_sec > MAX_EXECUTION_TIMEOUT_SEC {
+            return Err(AbiError::InputLimit(
+                "execution_timeout_sec exceeds the maximum of 86400 seconds",
             ));
         }
         Ok(())
@@ -305,6 +317,7 @@ impl Request {
             regions,
             points: copied_points,
             statistic,
+            execution_timeout_sec: self.execution_timeout_sec,
         })
     }
 }
@@ -338,6 +351,7 @@ pub(crate) struct CopiedRequest {
     pub(crate) regions: Vec<CopiedRegion>,
     pub(crate) points: Vec<CopiedPoint>,
     pub(crate) statistic: Option<String>,
+    pub(crate) execution_timeout_sec: u64,
 }
 
 #[repr(C)]
@@ -555,13 +569,14 @@ const _: () = {
     assert!(offset_of!(Point, id) == 0);
     assert!(offset_of!(Point, latitude) == 16);
     assert!(offset_of!(Point, longitude) == 24);
-    assert!(size_of::<Request>() == 200);
+    assert!(size_of::<Request>() == 208);
     assert!(align_of::<Request>() == 8);
     assert!(offset_of!(Request, variables) == 80);
     assert!(offset_of!(Request, init_us) == 96);
     assert!(offset_of!(Request, regions) == 152);
     assert!(offset_of!(Request, points) == 168);
     assert!(offset_of!(Request, statistic) == 184);
+    assert!(offset_of!(Request, execution_timeout_sec) == 200);
     assert!(size_of::<Column>() == 56);
     assert!(align_of::<Column>() == 8);
     assert!(size_of::<Batch>() == 24);
@@ -603,6 +618,7 @@ mod tests {
             points: ptr::null(),
             point_count: 0,
             statistic: empty_bytes(),
+            execution_timeout_sec: 0,
         }
     }
 
@@ -669,6 +685,28 @@ mod tests {
         assert_eq!(copied.points[0].id, b"st-1");
         assert_eq!(copied.points[0].latitude, 34.25);
         assert_eq!(copied.points[0].longitude, 108.95);
+    }
+
+    #[test]
+    fn request_header_validates_execution_timeout_sec() {
+        let mut request = valid_request();
+        request.execution_timeout_sec = MAX_EXECUTION_TIMEOUT_SEC;
+        request.validate_header().unwrap();
+        assert_eq!(
+            unsafe { request.copy_inputs() }.unwrap().execution_timeout_sec,
+            MAX_EXECUTION_TIMEOUT_SEC
+        );
+        request.execution_timeout_sec = MAX_EXECUTION_TIMEOUT_SEC + 1;
+        assert!(matches!(
+            request.validate_header(),
+            Err(AbiError::InputLimit(_))
+        ));
+        request.op = OP_CATALOG;
+        request.execution_timeout_sec = 10;
+        assert!(matches!(
+            request.validate_header(),
+            Err(AbiError::InputLimit(_))
+        ));
     }
 
     #[test]

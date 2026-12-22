@@ -10,8 +10,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
 use zarrs::array::{Array, CodecOptions};
 use zarrs::storage::AsyncReadableStorageTraits;
 use zarrs_chunk_grid::ArraySubset;
@@ -19,7 +21,7 @@ use zarrs_chunk_grid::ArraySubset;
 use crate::array::{ArrayShape, DataArray, LayoutError};
 use crate::blocks::{
     chunks_per_shard, minimum_block_point_bytes, plan_blocks_with_budget, table_bytes, BlockError,
-    BlockPlan, BlockSelection, GridPoint, GridShape,
+    BlockPlan, BlockSelection, GridPoint, GridShape, PointSlot,
 };
 use crate::coordinates::{
     matching_lead_times, select_init_time, validate_latitude, validate_longitude, Axis, BBox,
@@ -30,6 +32,8 @@ use crate::membership::{
 };
 use crate::runtime::{Execution, RuntimeError};
 use crate::session::{redact, OpenRepository, SessionError, Version};
+
+mod statistical;
 
 /// Decoded variable bytes plus buffers may not exceed this per execution.
 pub const MAX_DECODE_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
@@ -175,10 +179,13 @@ struct PlannedVariable<S>
 where
     S: AsyncReadableStorageTraits + 'static,
 {
-    data: DataArray<S>,
+    data: Arc<DataArray<S>>,
     shape: GridShape,
     chunk_shape: GridShape,
     statistical_layer: Option<(crate::statistic::Layer, u64)>,
+    layer_sizes: Vec<u64>,
+    decode_scratch_bytes: u64,
+    spatial_points: Arc<[PointSlot]>,
     blocks: BlockPlan,
 }
 
@@ -393,6 +400,8 @@ where
     row_count: usize,
     region_ids: Vec<String>,
     points: Vec<PointMeta>,
+    window_leads: usize,
+    max_decode_work_bytes: u64,
     projected_buffer_bytes: u64,
 }
 
@@ -405,7 +414,15 @@ where
         store: Arc<S>,
         query: &MultiReadQuery<'_>,
     ) -> Result<Self, ReaderError> {
-        Self::plan_inner(repo, store, query, None).await
+        Self::plan_inner(repo, store, query, None, false).await
+    }
+
+    pub async fn plan_streaming(
+        repo: &OpenRepository,
+        store: Arc<S>,
+        query: &MultiReadQuery<'_>,
+    ) -> Result<Self, ReaderError> {
+        Self::plan_inner(repo, store, query, None, true).await
     }
 
     pub async fn plan_with_axes(
@@ -414,7 +431,16 @@ where
         query: &MultiReadQuery<'_>,
         axes: &GridAxes,
     ) -> Result<Self, ReaderError> {
-        Self::plan_inner(repo, store, query, Some(axes)).await
+        Self::plan_inner(repo, store, query, Some(axes), false).await
+    }
+
+    pub async fn plan_with_axes_streaming(
+        repo: &OpenRepository,
+        store: Arc<S>,
+        query: &MultiReadQuery<'_>,
+        axes: &GridAxes,
+    ) -> Result<Self, ReaderError> {
+        Self::plan_inner(repo, store, query, Some(axes), true).await
     }
 
     async fn plan_inner(
@@ -422,6 +448,7 @@ where
         store: Arc<S>,
         query: &MultiReadQuery<'_>,
         predecoded_axes: Option<&GridAxes>,
+        streaming: bool,
     ) -> Result<Self, ReaderError> {
         if query.variables.is_empty() {
             return Err(LayoutError::new("", "at least one variable is required").into());
@@ -520,6 +547,13 @@ where
             .checked_mul(spatial.latitude.len())
             .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?;
         let active_leads = if row_count == 0 { 0 } else { lead_count };
+        if statistic_index.is_some() {
+            remaining_task_budget = statistical::reserve_layer_size_tables(
+                remaining_task_budget,
+                active_leads,
+                variable_count,
+            )?;
+        }
         let mut leads = Vec::with_capacity(active_leads);
         let mut lead_indices = Vec::with_capacity(active_leads);
         for lead_match in matched_leads.take(active_leads) {
@@ -533,24 +567,45 @@ where
 
         let repo_uri = repo.repo_uri().to_owned();
         let snapshot_id = repo.snapshot_id().to_string();
-        let result_bytes = ResultLayout {
-            row_count,
-            lead_count,
-            repo_uri: &repo_uri,
-            snapshot_id: &snapshot_id,
-            region_ids,
-            points,
-        }
-        .estimate(
-            data_arrays
-                .iter()
-                .map(|data| (data.name.as_str(), data.units.as_deref())),
-            &spatial.entities,
-        )?;
+        let rows_per_lead = spatial.latitude.len();
+        let var_meta: Vec<(String, Option<String>)> = data_arrays
+            .iter()
+            .map(|data| (data.name.clone(), data.units.clone()))
+            .collect();
+        let estimate_for_leads = |window_lead_count: usize| -> Result<u64, ReaderError> {
+            let window_rows = window_lead_count
+                .checked_mul(rows_per_lead)
+                .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?;
+            ResultLayout {
+                row_count: window_rows,
+                lead_count: window_lead_count,
+                repo_uri: &repo_uri,
+                snapshot_id: &snapshot_id,
+                region_ids,
+                points,
+            }
+            .estimate(
+                var_meta
+                    .iter()
+                    .map(|(name, units)| (name.as_str(), units.as_deref())),
+                &spatial.entities,
+            )
+        };
+        let is_statistical = statistic_index.is_some();
+        let stream_statistical = streaming && is_statistical && row_count > 0;
+        let full_result_bytes = if stream_statistical {
+            0
+        } else {
+            estimate_for_leads(lead_count)?
+        };
 
         let mut planned_vars = Vec::with_capacity(variable_count);
         let mut max_decode_work_bytes = 0;
-        let mut projected_buffer_bytes = check_decode_budget(result_bytes, max_decode_work_bytes)?;
+        let mut projected_buffer_bytes = if stream_statistical {
+            0
+        } else {
+            check_decode_budget(full_result_bytes, max_decode_work_bytes)?
+        };
         for data in data_arrays {
             // A selected statistic is constant throughout a scan. The planner only
             // needs the other four axes, with physical indices kept unchanged.
@@ -561,19 +616,73 @@ where
             };
             let outer = chunk_shape_of(&data)?;
             let statistical_layer = data.layer.zip(statistic_index);
-            let (chunk_shape, shard_shape, decode_work_bytes) = if let Some((_, index)) =
-                statistical_layer
-            {
-                let bytes = crate::statistic::working_bytes(
+            if let Some((_, index)) = statistical_layer {
+                // Validate every lead's manifest size before reading any payload.
+                let layer_sizes = crate::statistic::layer_sizes(
                     &data.array,
                     outer,
                     init_match.index as u64,
                     index,
                     &lead_indices,
-                    spatial.points.len(),
                 )
                 .await?;
-                (outer, None, bytes)
+                let decode_scratch_bytes = if row_count == 0 {
+                    0
+                } else {
+                    crate::statistic::decode_scratch_bytes(outer, spatial.points.len())?
+                };
+                let largest = layer_sizes.iter().copied().max().unwrap_or(0);
+                let decode_work_bytes = if row_count == 0 {
+                    0
+                } else {
+                    largest
+                        .checked_add(decode_scratch_bytes)
+                        .ok_or_else(|| ReaderError::Budget("decoder buffer size overflow".into()))?
+                };
+                max_decode_work_bytes = max_decode_work_bytes.max(decode_work_bytes);
+                if !stream_statistical {
+                    projected_buffer_bytes =
+                        check_decode_budget(full_result_bytes, max_decode_work_bytes)?;
+                }
+                // Statistical layers have one global spatial chunk `[1, 1, y, x]`,
+                // so planning one lead yields the canonical chunk-ordered point slots
+                // without duplicating them across every lead.
+                let spatial_points: Arc<[PointSlot]> = if row_count == 0 {
+                    Arc::from([])
+                } else {
+                    let single_lead = [lead_indices[0]];
+                    let single_plan = plan_variable_blocks(
+                        &BlockSelection {
+                            shape,
+                            chunk_shape: outer,
+                            init_index: init_match.index as u64,
+                            lead_indices: &single_lead,
+                            points: &spatial.points,
+                            shard_shape: None,
+                        },
+                        &mut remaining_task_budget,
+                    )?;
+                    debug_assert_eq!(single_plan.tasks.len(), 1);
+                    single_plan
+                        .tasks
+                        .into_iter()
+                        .next()
+                        .map(|task| Arc::from(task.points))
+                        .unwrap_or_else(|| Arc::from([]))
+                };
+                planned_vars.push(PlannedVariable {
+                    data: Arc::new(data),
+                    shape,
+                    chunk_shape: outer,
+                    statistical_layer,
+                    layer_sizes,
+                    decode_scratch_bytes,
+                    spatial_points,
+                    blocks: BlockPlan {
+                        tasks: Vec::new(),
+                        shards: Vec::new(),
+                    },
+                });
             } else {
                 let inner = shard_shape_of(&data)?;
                 let chunk_shape = inner.unwrap_or(outer);
@@ -594,29 +703,41 @@ where
                         .checked_add(index_bytes)
                         .ok_or_else(|| ReaderError::Budget("decoder buffer size overflow".into()))?
                 };
-                (chunk_shape, shard_shape, bytes)
-            };
-            max_decode_work_bytes = max_decode_work_bytes.max(decode_work_bytes);
-            projected_buffer_bytes = check_decode_budget(result_bytes, max_decode_work_bytes)?;
-            let blocks = plan_variable_blocks(
-                &BlockSelection {
+                max_decode_work_bytes = max_decode_work_bytes.max(bytes);
+                projected_buffer_bytes =
+                    check_decode_budget(full_result_bytes, max_decode_work_bytes)?;
+                let blocks = plan_variable_blocks(
+                    &BlockSelection {
+                        shape,
+                        chunk_shape,
+                        init_index: init_match.index as u64,
+                        lead_indices: &lead_indices,
+                        points: &spatial.points,
+                        shard_shape,
+                    },
+                    &mut remaining_task_budget,
+                )?;
+                planned_vars.push(PlannedVariable {
+                    data: Arc::new(data),
                     shape,
                     chunk_shape,
-                    init_index: init_match.index as u64,
-                    lead_indices: &lead_indices,
-                    points: &spatial.points,
-                    shard_shape,
-                },
-                &mut remaining_task_budget,
-            )?;
-            planned_vars.push(PlannedVariable {
-                data,
-                shape,
-                chunk_shape,
-                statistical_layer,
-                blocks,
-            });
+                    statistical_layer: None,
+                    layer_sizes: Vec::new(),
+                    decode_scratch_bytes: 0,
+                    spatial_points: Arc::from([]),
+                    blocks,
+                });
+            }
         }
+
+        let window_leads = if stream_statistical {
+            let (leads_per_window, window_peak) =
+                statistical::plan_window(active_leads, max_decode_work_bytes, estimate_for_leads)?;
+            projected_buffer_bytes = window_peak;
+            leads_per_window
+        } else {
+            active_leads
+        };
 
         Ok(Self {
             variables: planned_vars,
@@ -629,6 +750,8 @@ where
             row_count,
             region_ids: region_ids.to_vec(),
             points: points.to_vec(),
+            window_leads,
+            max_decode_work_bytes,
             projected_buffer_bytes,
         })
     }
@@ -671,6 +794,137 @@ where
         self.row_count
     }
 
+    fn is_statistical(&self) -> bool {
+        self.variables
+            .first()
+            .is_some_and(|v| v.statistical_layer.is_some())
+    }
+
+    fn estimate_window_bytes(&self, window_lead_count: usize) -> Result<u64, ReaderError> {
+        let rows_per_lead = self.spatial.latitude.len();
+        let window_rows = window_lead_count
+            .checked_mul(rows_per_lead)
+            .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?;
+        ResultLayout {
+            row_count: window_rows,
+            lead_count: window_lead_count,
+            repo_uri: &self.repo_uri,
+            snapshot_id: &self.snapshot_id,
+            region_ids: &self.region_ids,
+            points: &self.points,
+        }
+        .estimate(
+            self.variables
+                .iter()
+                .map(|v| (v.data.name.as_str(), v.data.units.as_deref())),
+            &self.spatial.entities,
+        )
+    }
+
+    fn build_window(&self, leads: &[LeadTimeMatch]) -> Result<ColumnarResult, ReaderError> {
+        let rows_per_lead = self.spatial.latitude.len();
+        let window_rows = leads
+            .len()
+            .checked_mul(rows_per_lead)
+            .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?;
+        let mut lead_time_sec = Vec::with_capacity(window_rows);
+        let mut valid_time_micros_col = Vec::with_capacity(window_rows);
+        let mut latitude = Vec::with_capacity(window_rows);
+        let mut longitude = Vec::with_capacity(window_rows);
+        let mut entity_indices = if self.spatial.entities.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(window_rows)
+        };
+        for lead in leads {
+            let valid = crate::coordinates::valid_time_micros(self.init_micros, lead.seconds)?;
+            lead_time_sec.extend(std::iter::repeat_n(lead.seconds, rows_per_lead));
+            valid_time_micros_col.extend(std::iter::repeat_n(valid, rows_per_lead));
+            latitude.extend_from_slice(&self.spatial.latitude);
+            longitude.extend_from_slice(&self.spatial.longitude);
+            entity_indices.extend_from_slice(&self.spatial.entities);
+        }
+        Ok(ColumnarResult {
+            repo_uri: self.repo_uri.clone(),
+            snapshot_id: self.snapshot_id.clone(),
+            variables: self.variables.iter().map(|v| v.data.name.clone()).collect(),
+            units: self.variables.iter().map(|v| v.data.units.clone()).collect(),
+            init_micros: self.init_micros,
+            row_count: window_rows,
+            lead_time_sec,
+            valid_time_micros: valid_time_micros_col,
+            latitude,
+            longitude,
+            region_ids: self.region_ids.clone(),
+            points: self.points.clone(),
+            entity_indices,
+            values: self
+                .variables
+                .iter()
+                .map(|_| vec![f32::NAN; window_rows])
+                .collect(),
+            validities: self
+                .variables
+                .iter()
+                .map(|_| vec![0; window_rows.div_ceil(8)])
+                .collect(),
+        })
+    }
+
+    /// Stream statistical forecasts in windows of up to 24 lead times. The
+    /// sink receives whether another window follows. When it does, the sink
+    /// must release the current buffers before returning so the next window can
+    /// reuse the budget. Native four-dimensional scans emit once.
+    pub async fn read_windows<E, F, Fut>(
+        &self,
+        execution: &Execution,
+        cancel_token: Option<&CancellationToken>,
+        mut emit: F,
+    ) -> Result<ReadStats, E>
+    where
+        E: From<ReaderError>,
+        F: FnMut(ColumnarResult, bool) -> Fut,
+        Fut: Future<Output = Result<(), E>>,
+    {
+        if self.row_count == 0 {
+            return Ok(ReadStats {
+                peak_buffer_bytes: self.projected_buffer_bytes,
+                ..ReadStats::default()
+            });
+        }
+        if !self.is_statistical() {
+            let (result, stats) = self.read_all(execution).await?;
+            if result.row_count > 0 {
+                emit(result, false).await?;
+            }
+            return Ok(stats);
+        }
+        let mut stats = ReadStats {
+            peak_buffer_bytes: self.projected_buffer_bytes,
+            ..ReadStats::default()
+        };
+        let step = self.window_leads.max(1);
+        let mut start = 0;
+        while start < self.leads.len() {
+            let end = (start + step).min(self.leads.len());
+            let window_result_bytes = self.estimate_window_bytes(end - start)?;
+            let window = self
+                .read_statistical_window(
+                    start..end,
+                    window_result_bytes,
+                    execution,
+                    cancel_token,
+                    &mut stats,
+                )
+                .await?;
+            if window.row_count > 0 {
+                emit(window, end < self.leads.len()).await?;
+            }
+            start = end;
+        }
+        Ok(stats)
+    }
+
     /// Decode every planned chunk of every variable once into dense columnar
     /// buffers, enforcing the database decode permits and 128 MiB budget.
     pub async fn read_all(
@@ -681,106 +935,86 @@ where
             peak_buffer_bytes: self.projected_buffer_bytes,
             ..ReadStats::default()
         };
-        let variable_names: Vec<String> =
-            self.variables.iter().map(|v| v.data.name.clone()).collect();
-        let units: Vec<Option<String>> = self
-            .variables
-            .iter()
-            .map(|v| v.data.units.clone())
-            .collect();
-
-        let mut lead_time_sec = Vec::with_capacity(self.row_count);
-        let mut valid_time_micros_col = Vec::with_capacity(self.row_count);
-        let mut latitude = Vec::with_capacity(self.row_count);
-        let mut longitude = Vec::with_capacity(self.row_count);
-        let mut entity_indices = if self.spatial.entities.is_empty() {
-            Vec::new()
-        } else {
-            Vec::with_capacity(self.row_count)
-        };
-        let rows_per_lead = self.spatial.latitude.len();
-        for lead in &self.leads {
-            let valid = crate::coordinates::valid_time_micros(self.init_micros, lead.seconds)?;
-            lead_time_sec.extend(std::iter::repeat_n(lead.seconds, rows_per_lead));
-            valid_time_micros_col.extend(std::iter::repeat_n(valid, rows_per_lead));
-            latitude.extend_from_slice(&self.spatial.latitude);
-            longitude.extend_from_slice(&self.spatial.longitude);
-            entity_indices.extend_from_slice(&self.spatial.entities);
+        if self.is_statistical() && self.row_count > 0 {
+            let full_result_bytes = self.estimate_window_bytes(self.leads.len())?;
+            let projected = check_decode_budget(full_result_bytes, self.max_decode_work_bytes)?;
+            stats.peak_buffer_bytes = stats.peak_buffer_bytes.max(projected);
+            let result = self
+                .read_statistical_window(
+                    0..self.leads.len(),
+                    full_result_bytes,
+                    execution,
+                    None,
+                    &mut stats,
+                )
+                .await?;
+            return Ok((result, stats));
         }
 
-        let validity_bytes = self.row_count.div_ceil(8);
-        let mut all_values = Vec::with_capacity(self.variables.len());
-        let mut all_validities = Vec::with_capacity(self.variables.len());
+        let rows_per_lead = self.spatial.latitude.len();
+        let mut result = self.build_window(&self.leads)?;
         let options = CodecOptions::default();
 
-        for var in &self.variables {
-            let mut col_values = vec![f32::NAN; self.row_count];
-            let mut col_validity = vec![0u8; validity_bytes];
+        for (var_idx, var) in self.variables.iter().enumerate() {
+            let col_values = &mut result.values[var_idx];
+            let col_validity = &mut result.validities[var_idx];
             for task in &var.blocks.tasks {
                 let _permit = execution.acquire_decode_permit().await?;
-                let (decoded, dense) = if let Some((layer, index)) = var.statistical_layer {
-                    let samples = layer.samples(&var.data, index, task, execution).await?;
-                    (samples, None)
-                } else {
-                    let shape = task.shape.to_array();
-                    let (lat_lo, lat_hi, lon_lo, lon_hi) = task.points.iter().fold(
-                        (u64::MAX, 0, u64::MAX, 0),
-                        |(lat_lo, lat_hi, lon_lo, lon_hi), point| {
-                            (
-                                lat_lo.min(point.local_lat),
-                                lat_hi.max(point.local_lat + 1),
-                                lon_lo.min(point.local_lon),
-                                lon_hi.max(point.local_lon + 1),
-                            )
-                        },
-                    );
-                    let lat_extent = lat_hi - lat_lo;
-                    let lon_extent = lon_hi - lon_lo;
-                    let extent = [1u64, shape[1], lat_extent, lon_extent];
-                    let elements = extent
-                        .iter()
-                        .try_fold(1u64, |acc, n| acc.checked_mul(*n))
-                        .ok_or_else(|| ReaderError::Budget("chunk size overflow".into()))?;
-                    let mut offsets = task.offsets(var.chunk_shape);
-                    offsets[0] = self.init_index;
-                    offsets[2] += lat_lo;
-                    offsets[3] += lon_lo;
-                    let end: Vec<u64> = std::iter::zip(offsets, extent)
-                        .map(|(o, n)| o + n)
-                        .collect();
-                    let subset = ArraySubset::new_with_start_end_exc(offsets.to_vec(), end)
-                        .map_err(|error| {
-                            ReaderError::Layout(LayoutError::new(
-                                &var.data.name,
-                                format!("invalid chunk subset: {error}"),
-                            ))
-                        })?;
-                    let decoded: Vec<f32> = var
-                        .data
-                        .array
-                        .async_retrieve_array_subset_opt(&subset, &options)
-                        .await
-                        .map_err(|error| {
-                            ReaderError::Session(SessionError::Transport(redact(&format!(
-                                "decoding chunk {:?} failed: {error}",
-                                task.key.indices
-                            ))))
-                        })?;
-                    if decoded.len() as u64 != elements {
-                        return Err(ReaderError::Layout(LayoutError::new(
+                let shape = task.shape.to_array();
+                let (lat_lo, lat_hi, lon_lo, lon_hi) = task.points.iter().fold(
+                    (u64::MAX, 0, u64::MAX, 0),
+                    |(lat_lo, lat_hi, lon_lo, lon_hi), point| {
+                        (
+                            lat_lo.min(point.local_lat),
+                            lat_hi.max(point.local_lat + 1),
+                            lon_lo.min(point.local_lon),
+                            lon_hi.max(point.local_lon + 1),
+                        )
+                    },
+                );
+                let lat_extent = lat_hi - lat_lo;
+                let lon_extent = lon_hi - lon_lo;
+                let extent = [1u64, shape[1], lat_extent, lon_extent];
+                let elements = extent
+                    .iter()
+                    .try_fold(1u64, |acc, n| acc.checked_mul(*n))
+                    .ok_or_else(|| ReaderError::Budget("chunk size overflow".into()))?;
+                let mut offsets = task.offsets(var.chunk_shape);
+                offsets[0] = self.init_index;
+                offsets[2] += lat_lo;
+                offsets[3] += lon_lo;
+                let end: Vec<u64> = std::iter::zip(offsets, extent)
+                    .map(|(o, n)| o + n)
+                    .collect();
+                let subset = ArraySubset::new_with_start_end_exc(offsets.to_vec(), end)
+                    .map_err(|error| {
+                        ReaderError::Layout(LayoutError::new(
                             &var.data.name,
-                            format!("decoded {} elements, expected {elements}", decoded.len()),
-                        )));
-                    }
-                    (
-                        decoded,
-                        Some(DenseSubset {
-                            lat_start: lat_lo,
-                            lon_start: lon_lo,
-                            row_stride: lon_extent as usize,
-                            lead_stride: (lon_extent * lat_extent) as usize,
-                        }),
-                    )
+                            format!("invalid chunk subset: {error}"),
+                        ))
+                    })?;
+                let decoded: Vec<f32> = var
+                    .data
+                    .array
+                    .async_retrieve_array_subset_opt(&subset, &options)
+                    .await
+                    .map_err(|error| {
+                        ReaderError::Session(SessionError::Transport(redact(&format!(
+                            "decoding chunk {:?} failed: {error}",
+                            task.key.indices
+                        ))))
+                    })?;
+                if decoded.len() as u64 != elements {
+                    return Err(ReaderError::Layout(LayoutError::new(
+                        &var.data.name,
+                        format!("decoded {} elements, expected {elements}", decoded.len()),
+                    )));
+                }
+                let dense = DenseSubset {
+                    lat_start: lat_lo,
+                    lon_start: lon_lo,
+                    row_stride: lon_extent as usize,
+                    lead_stride: (lon_extent * lat_extent) as usize,
                 };
                 for lead in &task.leads {
                     let lead_pos = self
@@ -791,12 +1025,10 @@ where
                             len: var.shape.lead_time,
                         })?;
                     let row_lead_base = lead_pos * rows_per_lead;
-                    for (i, point) in task.points.iter().enumerate() {
-                        let index = dense.as_ref().map_or(i, |subset| {
-                            lead.local_index as usize * subset.lead_stride
-                                + (point.local_lat - subset.lat_start) as usize * subset.row_stride
-                                + (point.local_lon - subset.lon_start) as usize
-                        });
+                    for point in &task.points {
+                        let index = lead.local_index as usize * dense.lead_stride
+                            + (point.local_lat - dense.lat_start) as usize * dense.row_stride
+                            + (point.local_lon - dense.lon_start) as usize;
                         let value = decoded[index];
                         if !crate::array::is_missing(value, &var.data.missing_values) {
                             let point_rows = self.spatial.point_rows(point.source).ok_or(
@@ -816,30 +1048,9 @@ where
                 stats.decoded_chunks += 1;
                 stats.decoded_elements += decoded.len();
             }
-            all_values.push(col_values);
-            all_validities.push(col_validity);
         }
 
-        Ok((
-            ColumnarResult {
-                repo_uri: self.repo_uri.clone(),
-                snapshot_id: self.snapshot_id.clone(),
-                variables: variable_names,
-                units,
-                init_micros: self.init_micros,
-                row_count: self.row_count,
-                lead_time_sec,
-                valid_time_micros: valid_time_micros_col,
-                latitude,
-                longitude,
-                region_ids: self.region_ids.clone(),
-                points: self.points.clone(),
-                entity_indices,
-                values: all_values,
-                validities: all_validities,
-            },
-            stats,
-        ))
+        Ok((result, stats))
     }
 }
 
@@ -854,6 +1065,12 @@ pub struct ReadStats {
     pub dispatched_requests: u64,
     /// Peak bytes accounted against [`MAX_DECODE_BUFFER_BYTES`].
     pub peak_buffer_bytes: u64,
+    /// Compressed bytes fetched from statistical forecast layers.
+    pub fetched_bytes: u64,
+    /// Cumulative fetch duration across statistical layer requests (microseconds).
+    pub fetch_us: u64,
+    /// Cumulative decode duration across statistical layer decodes (microseconds).
+    pub decode_us: u64,
 }
 
 /// Pre-decoded latitude/longitude axes returned by [`MultiReader::read_axes`].
@@ -1288,5 +1505,220 @@ mod tests {
             check_decode_budget(larger, decode_bytes),
             Err(ReaderError::Budget(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn statistical_window_fetches_layers_concurrently_and_reports_stats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+        use zarrs::storage::{
+            byte_range::ByteRangeIterator, store::AsyncMemoryStore, AsyncMaybeBytesIterator,
+            StorageError, StoreKey,
+        };
+
+        struct BarrierStore {
+            inner: Arc<AsyncMemoryStore>,
+            barrier: Arc<Barrier>,
+            hits: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncReadableStorageTraits for BarrierStore {
+            async fn get_partial_many<'a>(
+                &'a self,
+                key: &StoreKey,
+                byte_ranges: ByteRangeIterator<'a>,
+            ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
+                if key.as_str().starts_with("wind/c/") && self.hits.fetch_add(1, Ordering::SeqCst) < 2
+                {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        self.barrier.wait(),
+                    )
+                    .await
+                    .expect("statistical layer fetches must run concurrently");
+                }
+                self.inner.get_partial_many(key, byte_ranges).await
+            }
+
+            async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+                self.inner.size_key(key).await
+            }
+
+            fn supports_get_partial(&self) -> bool {
+                self.inner.supports_get_partial()
+            }
+        }
+
+        let memory = AsyncMemoryStore::new();
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1, 1, 3, 1, 2],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 1, 1, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [
+                {"name": "scale_offset", "configuration": {"scale": 2.0, "offset": 10.0}},
+                {"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": "zstd", "configuration": {"level": 3, "checksum": false}}
+            ],
+            "dimension_names": ["init_time", "statistic", "lead_time", "y", "x"],
+            "attributes": {"units": "m s-1"}
+        });
+        let raw_meta = serde_json::to_vec(&meta).unwrap();
+        let store = Arc::new(memory);
+        use zarrs::storage::AsyncWritableStorageTraits;
+        store
+            .set(&StoreKey::new("wind/zarr.json").unwrap(), raw_meta.into())
+            .await
+            .unwrap();
+        let mut expected_bytes = 0u64;
+        let mut sizes = Vec::new();
+        for (lead, pair) in [(0u64, [2.0f32, 6.0f32]), (1u64, [f32::NAN, 10.0f32])] {
+            let mut raw = Vec::with_capacity(8);
+            for v in pair {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let compressed = zstd::bulk::compress(&raw, 3).unwrap();
+            expected_bytes += compressed.len() as u64;
+            sizes.push(compressed.len() as u64);
+            store
+                .set(
+                    &StoreKey::new(format!("wind/c/0/0/{lead}/0/0")).unwrap(),
+                    compressed.into(),
+                )
+                .await
+                .unwrap();
+        }
+        // Lead 2 intentionally omitted to exercise missing-chunk fill path.
+        sizes.push(0);
+
+        let wrapped = Arc::new(BarrierStore {
+            inner: Arc::clone(&store),
+            barrier: Arc::new(Barrier::new(2)),
+            hits: AtomicUsize::new(0),
+        });
+        let coords = vec![
+            ArrayShape {
+                shape: vec![1],
+                dimension_names: vec!["init_time".into()],
+            },
+            ArrayShape {
+                shape: vec![1],
+                dimension_names: vec!["statistic".into()],
+            },
+            ArrayShape {
+                shape: vec![3],
+                dimension_names: vec!["lead_time".into()],
+            },
+            ArrayShape {
+                shape: vec![1],
+                dimension_names: vec!["y".into()],
+            },
+            ArrayShape {
+                shape: vec![2],
+                dimension_names: vec!["x".into()],
+            },
+        ];
+        let data = crate::array::open_data(Arc::clone(&wrapped), "wind", &coords)
+            .await
+            .unwrap();
+        let shape = GridShape::new(1, 3, 1, 2);
+        let outer = GridShape::new(1, 1, 1, 2);
+        let layer = data.layer.unwrap();
+        let scratch = crate::statistic::decode_scratch_bytes(outer, 2).unwrap();
+        let spatial_points: Arc<[PointSlot]> = Arc::from([
+            PointSlot {
+                source: GridPoint::new(0, 0),
+                local_lat: 0,
+                local_lon: 0,
+            },
+            PointSlot {
+                source: GridPoint::new(0, 1),
+                local_lat: 0,
+                local_lon: 1,
+            },
+        ]);
+        let reader = MultiReader {
+            variables: vec![PlannedVariable {
+                data: Arc::new(data),
+                shape,
+                chunk_shape: outer,
+                statistical_layer: Some((layer, 0)),
+                layer_sizes: sizes,
+                decode_scratch_bytes: scratch,
+                spatial_points,
+                blocks: BlockPlan {
+                    tasks: Vec::new(),
+                    shards: Vec::new(),
+                },
+            }],
+            repo_uri: "https://example.test/repo".into(),
+            snapshot_id: "snap".into(),
+            init_index: 0,
+            init_micros: 0,
+            leads: vec![
+                LeadTimeMatch {
+                    index: 0,
+                    seconds: 3600,
+                },
+                LeadTimeMatch {
+                    index: 1,
+                    seconds: 7200,
+                },
+                LeadTimeMatch {
+                    index: 2,
+                    seconds: 10800,
+                },
+            ],
+            spatial: SpatialPlan {
+                points: vec![GridPoint::new(0, 0), GridPoint::new(0, 1)],
+                offsets: Vec::new(),
+                latitude: vec![0.0, 0.0],
+                longitude: vec![-180.0, -179.9],
+                entities: Vec::new(),
+            },
+            row_count: 6,
+            region_ids: Vec::new(),
+            points: Vec::new(),
+            window_leads: 2,
+            max_decode_work_bytes: scratch,
+            projected_buffer_bytes: scratch,
+        };
+        let runtime = crate::runtime::DatabaseRuntime::new().unwrap();
+        let execution = runtime.begin_execution().unwrap();
+        let mut windows = 0;
+        let stats: ReadStats = reader
+            .read_windows::<ReaderError, _, _>(&execution, None, |window, has_next| {
+                assert_eq!(has_next, windows == 0);
+                match windows {
+                    0 => {
+                        assert_eq!(window.row_count, 4);
+                        assert_eq!(window.values[0][0], 11.0);
+                        assert_eq!(window.values[0][1], 13.0);
+                        assert!(window.values[0][2].is_nan());
+                        assert_eq!(window.values[0][3], 15.0);
+                    }
+                    1 => {
+                        assert_eq!(window.row_count, 2);
+                        assert!(window.values[0].iter().all(|value| value.is_nan()));
+                    }
+                    _ => panic!("unexpected third window"),
+                }
+                windows += 1;
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(windows, 2);
+        assert_eq!(stats.decoded_chunks, 3);
+        assert_eq!(stats.fetched_bytes, expected_bytes);
+        drop(execution);
+        std::thread::spawn(move || runtime.shutdown())
+            .join()
+            .unwrap()
+            .unwrap();
     }
 }

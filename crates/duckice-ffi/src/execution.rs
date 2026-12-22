@@ -62,7 +62,11 @@ fn build_transport_runtime() -> Result<Arc<TransportRuntime>, ScanError> {
 /// overrides while still sharing the runtime's concurrency semaphore.
 pub(crate) fn start_transport_execution(
     transport: &TransportRuntime,
+    execution_timeout_sec: u64,
 ) -> Result<ExecutionContext, ScanError> {
+    let execution_timeout = (execution_timeout_sec > 0)
+        .then(|| Duration::from_secs(execution_timeout_sec))
+        .unwrap_or(duckice_core::runtime::EXECUTION_DEADLINE);
     #[cfg(feature = "test-probes")]
     if let Ok(milliseconds) = std::env::var("DUCKICE_TEST_REQUEST_TIMEOUT_MS") {
         if !milliseconds.is_empty() {
@@ -70,12 +74,18 @@ pub(crate) fn start_transport_execution(
                 ScanError::new(ERROR_INTERNAL, "invalid test request timeout override")
             })?;
             return transport
-                .start_execution_with_request_timeout(Duration::from_millis(milliseconds))
+                .start_execution_with_timeouts(
+                    Duration::from_millis(milliseconds),
+                    execution_timeout,
+                )
                 .map_err(|e| ScanError::new(ERROR_INTERNAL, e.to_string()));
         }
     }
     transport
-        .start_execution()
+        .start_execution_with_timeouts(
+            duckice_core::transport::TransportConfig::default().request_timeout,
+            execution_timeout,
+        )
         .map_err(|e| ScanError::new(ERROR_INTERNAL, e.to_string()))
 }
 
@@ -505,7 +515,10 @@ impl ScanProducer {
         if state.cancel_requested || state.closed {
             return Err(ScanError::cancelled());
         }
-        let execution = start_transport_execution(&self.inner.transport)?;
+        let execution = start_transport_execution(
+            &self.inner.transport,
+            self.inner.request.execution_timeout_sec,
+        )?;
         state.transport_execution = Some(execution.clone());
         Ok(execution)
     }
@@ -537,6 +550,16 @@ impl ScanProducer {
             }
         };
         self.inner.enqueue(owned)
+    }
+
+    /// Wait until both queued and borrowed batches have been released. The
+    /// producer is the only submitter, so no new batches can occupy the slots.
+    pub(crate) async fn wait_for_batch_release(&self) -> Result<(), ScanError> {
+        let mut permits = [const { None }; MAX_BUFFERED_BATCHES];
+        for permit in &mut permits {
+            *permit = Some(self.inner.acquire_batch_permit().await?);
+        }
+        Ok(())
     }
 
     pub(crate) fn finish(&self) {
@@ -832,7 +855,7 @@ pub unsafe extern "C" fn duckice_start(
             AbiError::InputLimit(message) => ScanError::new(ERROR_RESOURCE, message),
             _ => ScanError::internal(format!("invalid request: {error}")),
         })?;
-        let execution = begin_scan_execution(&runtime.database)?;
+        let execution = begin_scan_execution(&runtime.database, copied.execution_timeout_sec)?;
         let scan = DuckIceScan::from_request(
             copied,
             execution,
@@ -990,7 +1013,10 @@ pub unsafe extern "C" fn duckice_close(scan: *mut DuckIceScan) {
     }));
 }
 
-fn begin_scan_execution(database: &DatabaseRuntime) -> Result<Execution, ScanError> {
+fn begin_scan_execution(
+    database: &DatabaseRuntime,
+    execution_timeout_sec: u64,
+) -> Result<Execution, ScanError> {
     #[cfg(feature = "test-probes")]
     if let Ok(milliseconds) = std::env::var("DUCKICE_TEST_EXECUTION_TIMEOUT_MS") {
         let milliseconds = milliseconds
@@ -998,6 +1024,11 @@ fn begin_scan_execution(database: &DatabaseRuntime) -> Result<Execution, ScanErr
             .map_err(|_| ScanError::internal("invalid test execution timeout override"))?;
         return database
             .begin_execution_with_timeout(Duration::from_millis(milliseconds))
+            .map_err(ScanError::from_runtime);
+    }
+    if execution_timeout_sec > 0 {
+        return database
+            .begin_execution_with_timeout(Duration::from_secs(execution_timeout_sec))
             .map_err(ScanError::from_runtime);
     }
     database.begin_execution().map_err(ScanError::from_runtime)
@@ -1068,6 +1099,7 @@ mod tests {
             points: ptr::null(),
             point_count: 0,
             statistic: empty_bytes(),
+            execution_timeout_sec: 0,
         }
     }
 
@@ -1264,6 +1296,55 @@ mod tests {
         scan.close();
         drop(scan);
         database.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn window_backpressure_waits_for_borrowed_and_queued_batches() {
+        for cancel in [false, true] {
+            let database = Arc::new(DatabaseRuntime::new().expect("database runtime"));
+            let scan = new_scan(&database);
+            let (filled_tx, filled_rx) = mpsc::channel();
+            let (advanced_tx, advanced_rx) = mpsc::channel();
+            start_with_producer(&scan, move |producer| async move {
+                submit(&producer, 1).await?;
+                submit(&producer, 2).await?;
+                filled_tx.send(()).expect("first window queued");
+                producer.wait_for_batch_release().await?;
+                advanced_tx.send(()).expect("next window can start");
+                submit(&producer, 3).await
+            })
+            .expect("start producer");
+            filled_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let NextEvent::Batch(first) = scan.wait_next(0) else {
+                panic!("expected the first batch");
+            };
+            scan.release_batch(first);
+            let NextEvent::Batch(second) = scan.wait_next(0) else {
+                panic!("expected the second batch");
+            };
+            assert_eq!(
+                advanced_rx.recv_timeout(Duration::from_millis(40)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "the borrowed second batch still pins the first window"
+            );
+            if cancel {
+                scan.cancel();
+                wait_for_activity(&database, (1, 0, 0));
+                assert_eq!(advanced_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+                scan.release_batch(second);
+            } else {
+                scan.release_batch(second);
+                advanced_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                let NextEvent::Batch(third) = scan.wait_next(1000) else {
+                    panic!("expected the next window's first batch");
+                };
+                assert_eq!(batch_value(third), 3);
+                scan.release_batch(third);
+            }
+            scan.close();
+            drop(scan);
+            database.shutdown().expect("shutdown");
+        }
     }
 
     #[test]

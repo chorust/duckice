@@ -231,7 +231,8 @@ std::unique_ptr<BoundRequest> BoundRequest::Copy() const {
 bool BoundRequest::Equals(const BoundRequest &other) const {
 	if (request.op != other.request.op || request.flags != other.request.flags ||
 	    request.init_us != other.request.init_us || request.min_sec != other.request.min_sec ||
-	    request.max_sec != other.request.max_sec) {
+	    request.max_sec != other.request.max_sec ||
+	    request.execution_timeout_sec != other.request.execution_timeout_sec) {
 		return false;
 	}
 	for (idx_t i = 0; i < 4; i++) {

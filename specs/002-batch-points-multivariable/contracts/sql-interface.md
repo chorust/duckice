@@ -21,6 +21,10 @@
   - `read_icechunk_regions`：上述 7 列 + `region_id`
   - 传入 `statistic` 时，以上三种宽表均额外保留 `statistic`。
 
+### 执行超时
+
+`read_icechunk` 和 `read_icechunk_regions` 均接受可选的 `BIGINT` 命名参数 `execution_timeout_sec`，取值范围为 `1..=86400` 秒。省略时使用 300 秒。显式 `NULL` 和越界值在绑定时拒绝。超时覆盖本次读取执行，单次 HTTP 请求仍受独立的请求超时约束。执行超时按 `resource`（9）报告。
+
 ### 空间选择与匹配（`read_icechunk` 专用）
 
 `read_icechunk` 必须且只能提供三种空间选择之一：单点（`latitude` + `longitude`）、矩形（`bbox`）或批量站点（`points`）。`read_icechunk_regions` 拒绝 `points` 与 `match`。

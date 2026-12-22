@@ -11,7 +11,7 @@ use std::sync::Arc;
 use duckice_core::catalog::{Catalog, CatalogError, CatalogStatus};
 use duckice_core::coordinates::{BBox, MatchMode};
 use duckice_core::reader::{
-    read_multi, ColumnarResult, MultiReadQuery, MultiReader, MultiSelection, PointMeta, ReadStats,
+    ColumnarResult, GridAxes, MultiReadQuery, MultiReader, MultiSelection, PointMeta, ReadStats,
 };
 use duckice_core::request::{preflight_points, OutputKind, VariableList};
 use duckice_core::runtime::RuntimeError;
@@ -32,8 +32,14 @@ const _: () = assert!(BATCH_ROWS % 8 == 0);
 #[cfg(feature = "test-probes")]
 fn report_read_stats(stats: &ReadStats) {
     eprintln!(
-        "DUCKICE_TEST_STATS decoded_chunks={} decoded_elements={} peak_buffer_bytes={} dispatched_requests={}",
-        stats.decoded_chunks, stats.decoded_elements, stats.peak_buffer_bytes, stats.dispatched_requests
+        "DUCKICE_TEST_STATS decoded_chunks={} decoded_elements={} peak_buffer_bytes={} dispatched_requests={} fetch_bytes={} fetch_us={} decode_us={}",
+        stats.decoded_chunks,
+        stats.decoded_elements,
+        stats.peak_buffer_bytes,
+        stats.dispatched_requests,
+        stats.fetched_bytes,
+        stats.fetch_us,
+        stats.decode_us
     );
 }
 
@@ -470,25 +476,45 @@ struct RegionSelection {
     ids: Vec<String>,
 }
 
-/// Read with regions: coordinates first, membership on this thread, then plan
-/// and decode all requested variables. Empty regions still validate all
-/// variables, layout, and time selection (zero variable chunks are read).
-async fn read_regions(
-    source: &str,
-    statistic: Option<&str>,
+async fn submit_window(
+    producer: &crate::execution::ScanProducer,
+    result: ColumnarResult,
+    layout: OutputLayout,
+    has_next: bool,
+) -> Result<(), ScanError> {
+    let total = result.row_count;
+    let result = Arc::new(result);
+    let mut start = 0;
+    while start < total {
+        let end = (start + BATCH_ROWS).min(total);
+        let shared = Arc::clone(&result);
+        producer
+            .submit_batch_with(|| columnar_batch(shared, start, end, layout))
+            .await?;
+        start = end;
+    }
+    drop(result);
+    if has_next {
+        // Either batch slot can still pin the entire window. Reuse the
+        // reader's buffer budget only after both have been released.
+        producer.wait_for_batch_release().await?;
+    }
+    Ok(())
+}
+
+impl From<duckice_core::reader::ReaderError> for ScanError {
+    fn from(error: duckice_core::reader::ReaderError) -> Self {
+        ScanError::new(error.code(), error.to_string())
+    }
+}
+
+// Prepare region membership against the same axes used to plan the read.
+fn select_regions(
+    axes: &GridAxes,
+    region: RegionSelection,
     execution: &duckice_core::transport::ExecutionContext,
     runtime_execution: &duckice_core::runtime::Execution,
-    spec: &ReadRequestSpec,
-    region: RegionSelection,
-) -> Result<(ColumnarResult, ReadStats), ScanError> {
-    use duckice_core::session::OpenRepository;
-    let repo = OpenRepository::open(source, &spec.version, execution)
-        .await
-        .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
-    let store = repo.store();
-    let axes = MultiReader::read_axes(&store, statistic)
-        .await
-        .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
+) -> Result<MultiSelection, ScanError> {
     let membership = {
         let prepared = duckice_core::geometry::prepare_regions(&region.regions)
             .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
@@ -527,20 +553,10 @@ async fn read_regions(
             .map_err(|e| ScanError::new(ERROR_RESOURCE, e.to_string()))?;
         membership
     };
-    let selection = MultiSelection::Regions {
+    Ok(MultiSelection::Regions {
         membership,
         region_ids: region.ids,
-    };
-    let query = spec.query(&selection, statistic);
-    let reader = MultiReader::plan_with_axes(&repo, store, &query, &axes)
-        .await
-        .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
-    let (result, mut stats) = reader
-        .read_all(runtime_execution)
-        .await
-        .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
-    stats.dispatched_requests = execution.last_dispatch_sequence();
-    Ok((result, stats))
+    })
 }
 
 /// Dispatch a read op. Returns `None` when `op` is not a read op.
@@ -626,54 +642,37 @@ pub(crate) fn start_read(
             None => repo_url,
         };
         let statistic = producer.request().statistic.as_deref();
-        let (result, stats) = match selection {
+        let repo = duckice_core::session::OpenRepository::open(&source, &spec.version, &execution)
+            .await
+            .map_err(|error| ScanError::new(error.code(), error.to_string()))?;
+        let store = repo.store();
+        let (selection, axes) = match selection {
             DecodedSelection::Regions(region) => {
-                read_regions(
-                    &source,
-                    statistic,
-                    &execution,
-                    &runtime_execution,
-                    &spec,
-                    region,
-                )
-                .await?
+                let axes = MultiReader::read_axes(&store, statistic).await?;
+                let selection = select_regions(&axes, region, &execution, &runtime_execution)?;
+                (selection, Some(axes))
             }
-            selection => {
-                let sel = match selection {
-                    DecodedSelection::Point { lat, lon, mode } => {
-                        MultiSelection::Point { lat, lon, mode }
-                    }
-                    DecodedSelection::Bbox(bbox) => MultiSelection::Bbox(bbox),
-                    DecodedSelection::Points { points, mode } => {
-                        MultiSelection::Points { points, mode }
-                    }
-                    DecodedSelection::Regions(_) => unreachable!(),
-                };
-                let query = spec.query(&sel, statistic);
-                read_multi(
-                    &source,
-                    &spec.version,
-                    &execution,
-                    &runtime_execution,
-                    &query,
-                )
-                .await
-                .map_err(|e| ScanError::new(e.code(), e.to_string()))?
+            DecodedSelection::Point { lat, lon, mode } => (MultiSelection::Point { lat, lon, mode }, None),
+            DecodedSelection::Bbox(bbox) => (MultiSelection::Bbox(bbox), None),
+            DecodedSelection::Points { points, mode } => (MultiSelection::Points { points, mode }, None),
+        };
+        let reader = {
+            let query = spec.query(&selection, statistic);
+            match &axes {
+                Some(axes) => MultiReader::plan_with_axes_streaming(&repo, store, &query, axes).await?,
+                None => MultiReader::plan_streaming(&repo, store, &query).await?,
             }
         };
+        drop(selection);
+        drop(axes);
+        let cancel_token = execution.cancellation_token();
+        let mut stats = reader
+            .read_windows(&runtime_execution, Some(&cancel_token), |window, has_next| {
+                submit_window(&producer, window, spec.layout, has_next)
+            })
+            .await?;
+        stats.dispatched_requests = execution.last_dispatch_sequence();
         report_read_stats(&stats);
-        let total = result.row_count;
-        let result = Arc::new(result);
-        let layout = spec.layout;
-        let mut start = 0;
-        while start < total {
-            let end = (start + BATCH_ROWS).min(total);
-            let shared = Arc::clone(&result);
-            producer
-                .submit_batch_with(|| columnar_batch(shared, start, end, layout))
-                .await?;
-            start = end;
-        }
         producer.finish();
         Ok(())
     }))

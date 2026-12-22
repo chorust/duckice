@@ -63,6 +63,8 @@ ORDER BY lead_time_sec;
 
 The query opens an anonymous HTTPS repository read-only and pins the requested snapshot for that execution. Values confirmed as missing remain in the output as `NULL`. Use `COPY` to export results through DuckDB.
 
+Both `read_icechunk` and `read_icechunk_regions` accept `execution_timeout_sec` from 1 to 86,400 seconds. The default is 300 seconds. Individual HTTP requests have their own timeout.
+
 ## WeatherNext 3
 
 For the Dynamical WeatherNext 3 (WN3) collections, select one ensemble statistic by its exact label (`mean`, `p10`, `p25`, `p50`, `p75`, or `p90`). Both read functions append a `statistic VARCHAR` column when the argument is present. Leave it out for four-dimensional forecasts such as GFS. An absent or unknown statistic on WN3 fails before reading variable chunks.

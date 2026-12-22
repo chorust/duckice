@@ -47,6 +47,7 @@ typedef struct DuckIceRequest {
     const DuckIcePoint *points;
     uint64_t point_count;
     DuckIceBytes statistic; /* {NULL, 0} when omitted */
+    uint64_t execution_timeout_sec; /* 0 uses the 300 s default */
 } DuckIceRequest;
 
 typedef struct DuckIceColumn {
@@ -73,7 +74,7 @@ typedef struct DuckIceError {
 } DuckIceError;
 
 enum DuckIceAbiVersion {
-    DUCKICE_ABI_VERSION = 3,
+    DUCKICE_ABI_VERSION = 4,
 };
 
 enum DuckIceStatus {
@@ -160,13 +161,14 @@ static_assert(alignof(DuckIcePoint) == 8, "DuckIcePoint alignment changed");
 static_assert(offsetof(DuckIcePoint, id) == 0, "DuckIcePoint.id offset changed");
 static_assert(offsetof(DuckIcePoint, latitude) == 16, "DuckIcePoint.latitude offset changed");
 static_assert(offsetof(DuckIcePoint, longitude) == 24, "DuckIcePoint.longitude offset changed");
-static_assert(sizeof(DuckIceRequest) == 200, "DuckIceRequest layout changed");
+static_assert(sizeof(DuckIceRequest) == 208, "DuckIceRequest layout changed");
 static_assert(alignof(DuckIceRequest) == 8, "DuckIceRequest alignment changed");
 static_assert(offsetof(DuckIceRequest, variables) == 80, "DuckIceRequest.variables offset changed");
 static_assert(offsetof(DuckIceRequest, init_us) == 96, "DuckIceRequest.init_us offset changed");
 static_assert(offsetof(DuckIceRequest, regions) == 152, "DuckIceRequest.regions offset changed");
 static_assert(offsetof(DuckIceRequest, points) == 168, "DuckIceRequest.points offset changed");
 static_assert(offsetof(DuckIceRequest, statistic) == 184, "DuckIceRequest.statistic offset changed");
+static_assert(offsetof(DuckIceRequest, execution_timeout_sec) == 200, "DuckIceRequest.execution_timeout_sec offset changed");
 static_assert(sizeof(DuckIceColumn) == 56, "DuckIceColumn layout changed");
 static_assert(alignof(DuckIceColumn) == 8, "DuckIceColumn alignment changed");
 static_assert(sizeof(DuckIceBatch) == 24, "DuckIceBatch layout changed");

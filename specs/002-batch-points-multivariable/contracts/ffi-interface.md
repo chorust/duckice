@@ -1,8 +1,8 @@
-# DuckIce · C++ 与 Rust 的内部 C ABI v3
+# DuckIce · C++ 与 Rust 的内部 C ABI v4
 
 [SQL 契约](sql-interface.md) · [001 FFI 契约](../../001-read-icechunk/contracts/ffi-interface.md)
 
-`src/include/duckice_ffi.h` 与 `crates/duckice-ffi` 同步编译链接到同一扩展，使用 `DUCKICE_ABI_VERSION = 3`。v2 增加变量列表与站点列表，v3 在请求末尾增加统计量选择。调用契约、句柄所有权、生命周期、取消与错误码（1–11）沿用 ABI v1。
+`src/include/duckice_ffi.h` 与 `crates/duckice-ffi` 同步编译链接到同一扩展，使用 `DUCKICE_ABI_VERSION = 4`。v2 增加变量列表与站点列表，v3 增加统计量选择，v4 在请求末尾增加执行超时。调用契约、句柄所有权、生命周期、取消与错误码（1–11）沿用 ABI v1。
 
 ## 1. 数据布局变更
 
@@ -18,11 +18,12 @@ Request = { abi: u32, size: u32, op: u32, flags: u32,
             xy: [f64; 4],
             regions: *const Region, region_count: u64,
             points: *const Point, point_count: u64,
-            statistic: Bytes }
+            statistic: Bytes, execution_timeout_sec: u64 }
 ```
 
-- `abi = 3`，`size = sizeof(DuckIceRequest)`（64 位平台为 `200` 字节）。C++ 与 Rust 均断言布局和关键字段偏移。
+- `abi = 4`，`size = sizeof(DuckIceRequest)`（64 位平台为 `208` 字节）。C++ 与 Rust 均断言布局和关键字段偏移。
 - `statistic` 位于偏移 `184`，共 `16` 字节。省略时为 `{NULL, 0}`。仅操作 `3..=6` 可传入非空白 UTF-8 标签，按原字节保留。
+- `execution_timeout_sec` 位于偏移 `200`，共 `8` 字节。值 `0` 表示采用默认的 300 秒。操作 `3..=6` 可传 `1..=86400`，其余操作须填 `0`。Rust 将超时用于扫描截止时间和传输执行截止时间。
 - `DuckIcePoint` 布局：`id`（offset 0, 16B）、`latitude`（offset 16, 8B）、`longitude`（offset 24, 8B），总计 32 字节。
 
 ### 操作码（`DuckIceOperation`）

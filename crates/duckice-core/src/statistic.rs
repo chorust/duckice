@@ -4,12 +4,13 @@
 use std::io::Read;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use serde::Deserialize;
-use zarrs::array::{Array, ArrayMetadata, ArrayMetadataV3};
+use zarrs::array::{Array, ArrayMetadata, ArrayMetadataV3, FillValue};
 use zarrs::storage::{AsyncReadableStorageTraits, StoreKey};
 
 use crate::array::{decode_fill_value, open_coordinate, ArrayShape, DataArray, LayoutError};
-use crate::blocks::{ChunkTask, GridShape};
+use crate::blocks::{GridShape, PointSlot};
 use crate::reader::{ReaderError, MAX_DECODE_BUFFER_BYTES};
 use crate::runtime::Execution;
 use crate::session::{redact, SessionError};
@@ -135,21 +136,26 @@ fn layer_bytes(shape: GridShape) -> Result<usize, ReaderError> {
         .ok_or_else(|| ReaderError::Budget("statistical layer exceeds decode budget".into()))
 }
 
-pub(crate) async fn working_bytes<S: AsyncReadableStorageTraits + 'static>(
+pub(crate) fn decode_scratch_bytes(shape: GridShape, points: usize) -> Result<u64, ReaderError> {
+    let length = layer_bytes(shape)?;
+    // A bounded zstd window, decoder scratch, streaming read buffer and output.
+    Ok(((1 << WINDOW_LOG) + 1024 * 1024 + length.min(BUFFER_BYTES) + points * 4) as u64)
+}
+
+pub(crate) async fn layer_sizes<S: AsyncReadableStorageTraits + 'static>(
     array: &Array<S>,
     shape: GridShape,
     init: u64,
     statistic: u64,
     leads: &[u64],
-    points: usize,
-) -> Result<u64, ReaderError> {
-    if leads.is_empty() || points == 0 {
-        return Ok(0);
+) -> Result<Vec<u64>, ReaderError> {
+    if leads.is_empty() {
+        return Ok(Vec::new());
     }
     let length = layer_bytes(shape)?;
     let limit = zstd::zstd_safe::compress_bound(length) as u64;
     let store = array.storage();
-    let mut largest = 0;
+    let mut sizes = Vec::with_capacity(leads.len());
     for &lead in leads {
         // Icechunk resolves this size from the pinned snapshot's manifest. No
         // variable payload is read, even when a later lead is over budget.
@@ -165,55 +171,76 @@ pub(crate) async fn working_bytes<S: AsyncReadableStorageTraits + 'static>(
         if size > limit {
             return Err(ReaderError::Budget("oversized compressed layer".into()));
         }
-        largest = largest.max(size);
+        sizes.push(size);
     }
-    // One encoded layer, a bounded zstd window, decoder scratch and output.
-    Ok(largest + ((1 << WINDOW_LOG) + 1024 * 1024 + length.min(BUFFER_BYTES) + points * 4) as u64)
+    Ok(sizes)
+}
+
+pub(crate) fn missing_fill_value(name: &str, fill_value: &FillValue) -> Result<f32, ReaderError> {
+    decode_fill_value(fill_value).ok_or_else(|| LayoutError::new(name, "invalid float32 fill").into())
+}
+
+pub(crate) async fn fetch<S: AsyncReadableStorageTraits + 'static>(
+    data: &DataArray<S>,
+    init: u64,
+    statistic: u64,
+    lead: u64,
+    shape: GridShape,
+) -> Result<Option<Bytes>, ReaderError> {
+    let failure = |message: String| {
+        SessionError::Transport(redact(&format!(
+            "reading {} layer failed: {message}",
+            data.name
+        )))
+    };
+    let Some(encoded) = data
+        .array
+        .async_retrieve_encoded_chunk(&[init, statistic, lead, 0, 0])
+        .await
+        .map_err(|e| failure(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let length = layer_bytes(shape)?;
+    if encoded.len() > zstd::zstd_safe::compress_bound(length) {
+        return Err(ReaderError::Budget("oversized compressed layer".into()));
+    }
+    Ok(Some(encoded))
 }
 
 impl Layer {
-    pub(crate) async fn samples<S: AsyncReadableStorageTraits + 'static>(
+    pub(crate) fn decode_samples(
         self,
-        data: &DataArray<S>,
-        statistic: u64,
-        task: &ChunkTask,
+        name: &str,
+        encoded: &[u8],
+        shape: GridShape,
+        points: &[PointSlot],
         execution: &Execution,
+        is_cancelled: impl Fn() -> bool,
     ) -> Result<Vec<f32>, ReaderError> {
-        let [init, lead, y, x] = task.key.indices;
         let failure = |message: String| {
-            SessionError::Transport(redact(&format!(
-                "reading {} layer failed: {message}",
-                data.name
-            )))
+            SessionError::Transport(redact(&format!("reading {name} layer failed: {message}")))
         };
-        let Some(encoded) = data
-            .array
-            .async_retrieve_encoded_chunk(&[init, statistic, lead, y, x])
-            .await
-            .map_err(|e| failure(e.to_string()))?
-        else {
-            let fill = decode_fill_value(data.array.fill_value())
-                .ok_or_else(|| LayoutError::new(&data.name, "invalid float32 fill"))?;
-            return Ok(vec![fill; task.points.len()]);
-        };
-        let length = layer_bytes(task.shape)?;
+        let length = layer_bytes(shape)?;
         if encoded.len() > zstd::zstd_safe::compress_bound(length) {
             return Err(ReaderError::Budget("oversized compressed layer".into()));
         }
         let io_error = |e: std::io::Error| failure(e.to_string());
-        let mut decoder = zstd::Decoder::with_buffer(&encoded[..]).map_err(io_error)?;
+        let mut decoder = zstd::Decoder::with_buffer(encoded).map_err(io_error)?;
         decoder.window_log_max(WINDOW_LOG).map_err(io_error)?;
         let mut buffer = vec![0; length.min(BUFFER_BYTES)];
-        let mut values = Vec::with_capacity(task.points.len());
-        let mut points = task.points.iter().peekable();
+        let mut values = Vec::with_capacity(points.len());
+        let mut points = points.iter().peekable();
         for start in (0..length).step_by(BUFFER_BYTES) {
             execution.check_active()?;
+            if is_cancelled() {
+                return Err(failure("HTTPS request cancelled".into()).into());
+            }
             let n = buffer.len().min(length - start);
             decoder.read_exact(&mut buffer[..n]).map_err(io_error)?;
             // Block planning sorts points by source row, then column within a chunk.
             while let Some(point) = points.peek() {
-                let position =
-                    (point.local_lat * task.shape.longitude + point.local_lon) as usize * 4;
+                let position = (point.local_lat * shape.longitude + point.local_lon) as usize * 4;
                 if position >= start + n {
                     break;
                 }
