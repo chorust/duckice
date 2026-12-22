@@ -41,11 +41,14 @@ PLANNED_OFFLINE_TESTS: List[Tuple[str, str, str]] = [
     ("test/sql/catalog.test", "T038", "icechunk_catalog and icechunk_variables contracts and failures"),
     ("test/integration/catalog_isolation.py", "T044", "Catalog isolation, A->B->A switching, zero-request checks"),
     ("test/integration/resource_limits.py", "T045", "Concurrency, timeout, memory budget, queue cancellation"),
+    ("test/sql/batch_multivar.test", "002-T010", "002 offline DESCRIBE, PREPARE, and bind-time validation"),
+    ("test/integration/batch_multivar.py", "002-T010", "002 batch points, wide multivariable, reuse, and cancellation"),
 ]
 
 PLANNED_ONLINE_TESTS: List[Tuple[str, str, str]] = [
     ("test/integration/gfs_point.py", "T017", "Public GFS forecast snapshot point benchmark"),
     ("test/integration/gfs_regions.py", "T029", "Public GFS forecast snapshot region benchmark"),
+    ("test/integration/gfs_batch_multivar.py", "002-T011", "Public GFS batch points + multivariable wide benchmark"),
 ]
 
 PLANNED_INTEGRATION_TESTS = {
@@ -57,6 +60,7 @@ PLANNED_INTEGRATION_TESTS = {
 KNOWN_ONLINE_FILENAMES = {
     "gfs_point.py",
     "gfs_regions.py",
+    "gfs_batch_multivar.py",
 }
 
 ONLINE_CONTENT_PATTERNS = [

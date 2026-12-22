@@ -143,7 +143,18 @@ pub struct LeadTimeMatch {
     pub seconds: i64,
 }
 
-/// One exact grid point, given as source row and column indices.
+/// Point-matching strategy for coordinate lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MatchMode {
+    /// Exact value match (`-0.0 == 0.0`); missing point is a selection error.
+    #[default]
+    Exact,
+    /// Nearest grid point per axis (periodic 360° on longitude; ties pick the
+    /// smaller source array index).
+    Nearest,
+}
+
+/// One matched grid point, given as source row and column indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GridPoint {
     pub row: usize,
@@ -377,17 +388,30 @@ pub fn select_lead_times(
     min_seconds: i64,
     max_seconds: i64,
 ) -> Result<Vec<LeadTimeMatch>, CoordinateError> {
+    matching_lead_times(lead_seconds, min_seconds, max_seconds)?.collect()
+}
+
+pub(crate) fn matching_lead_times(
+    lead_seconds: &[f64],
+    min_seconds: i64,
+    max_seconds: i64,
+) -> Result<
+    impl Iterator<Item = Result<LeadTimeMatch, CoordinateError>> + Clone + '_,
+    CoordinateError,
+> {
     if min_seconds < 0 || max_seconds < 0 || min_seconds > max_seconds {
         return Err(SelectionError::LeadTimeRangeInvalid.into());
     }
-    let mut matches = Vec::new();
-    for (index, &value) in lead_seconds.iter().enumerate() {
-        let seconds = lead_time_seconds(value)?;
-        if seconds >= min_seconds && seconds <= max_seconds {
-            matches.push(LeadTimeMatch { index, seconds });
-        }
-    }
-    Ok(matches)
+    Ok(lead_seconds
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, &value)| match lead_time_seconds(value) {
+            Ok(seconds) if (min_seconds..=max_seconds).contains(&seconds) => {
+                Some(Ok(LeadTimeMatch { index, seconds }))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }))
 }
 
 /// Convert lead seconds to microseconds with a checked multiply.
@@ -423,13 +447,13 @@ pub fn validate_longitude(values: &[f64]) -> Result<AxisOrder, CoordinateError> 
 /// same degree value, and a stored NaN can never match because the axis is
 /// rejected earlier as a layout error.
 pub fn select_latitude_point(latitude: &[f64], value: f64) -> Result<usize, CoordinateError> {
-    point_index(latitude, Axis::Latitude, value)
+    point_index(latitude, Axis::Latitude, value, MatchMode::Exact)
 }
 
 /// Find the source index of an exact longitude value; see
 /// [`select_latitude_point`] for the matching rules.
 pub fn select_longitude_point(longitude: &[f64], value: f64) -> Result<usize, CoordinateError> {
-    point_index(longitude, Axis::Longitude, value)
+    point_index(longitude, Axis::Longitude, value, MatchMode::Exact)
 }
 
 /// Select both source indices for one exact grid point.
@@ -443,6 +467,35 @@ pub fn select_point(
         row: select_latitude_point(latitude, lat)?,
         column: select_longitude_point(longitude, lon)?,
     })
+}
+
+/// Validate the latitude axis and find the nearest source index. Ties pick
+/// the smaller source index for either source order.
+pub fn select_nearest_latitude(latitude: &[f64], value: f64) -> Result<usize, CoordinateError> {
+    point_index(latitude, Axis::Latitude, value, MatchMode::Nearest)
+}
+
+/// Validate the longitude axis and find the nearest source index using 360°
+/// periodic distance. Ties pick the smaller source index for either order.
+pub fn select_nearest_longitude(longitude: &[f64], value: f64) -> Result<usize, CoordinateError> {
+    point_index(longitude, Axis::Longitude, value, MatchMode::Nearest)
+}
+
+/// Select both source indices for a point under the requested [`MatchMode`].
+pub fn select_point_with_mode(
+    latitude: &[f64],
+    longitude: &[f64],
+    lat: f64,
+    lon: f64,
+    mode: MatchMode,
+) -> Result<GridPoint, CoordinateError> {
+    match mode {
+        MatchMode::Exact => select_point(latitude, longitude, lat, lon),
+        MatchMode::Nearest => Ok(GridPoint {
+            row: select_nearest_latitude(latitude, lat)?,
+            column: select_nearest_longitude(longitude, lon)?,
+        }),
+    }
 }
 
 /// Select the closed latitude span inside `[south, north]`, for ascending and
@@ -525,15 +578,83 @@ fn validate_axis(values: &[f64], axis: Axis) -> Result<AxisOrder, CoordinateErro
     Ok(order)
 }
 
-fn point_index(values: &[f64], axis: Axis, value: f64) -> Result<usize, CoordinateError> {
-    if !value.is_finite() || !axis.contains(value) {
-        return Err(SelectionError::PointOutOfRange { axis }.into());
+/// An ordered source axis borrowed for any number of lookups after validation.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedAxis<'a> {
+    values: &'a [f64],
+    axis: Axis,
+    order: AxisOrder,
+}
+
+impl<'a> ValidatedAxis<'a> {
+    pub(crate) fn new(values: &'a [f64], axis: Axis) -> Result<Self, CoordinateError> {
+        let order = validate_axis(values, axis)?;
+        Ok(Self {
+            values,
+            axis,
+            order,
+        })
     }
-    validate_axis(values, axis)?;
-    values
-        .iter()
-        .position(|&candidate| candidate == value)
-        .ok_or(SelectionError::PointNotFound { axis }.into())
+
+    pub(crate) fn values(&self) -> &'a [f64] {
+        self.values
+    }
+
+    pub(crate) fn range(&self, low: f64, high: f64) -> Option<IndexRange> {
+        range_inside(self.order, self.values, low, high)
+    }
+
+    pub(crate) fn select(&self, value: f64, mode: MatchMode) -> Result<usize, CoordinateError> {
+        validate_point_value(self.axis, value)?;
+        self.index_at(value, mode)
+    }
+
+    fn index_at(&self, value: f64, mode: MatchMode) -> Result<usize, CoordinateError> {
+        let pos = insertion_point(self.order, self.values, value);
+        if mode == MatchMode::Exact {
+            return if self.values.get(pos) == Some(&value) {
+                Ok(pos)
+            } else {
+                Err(SelectionError::PointNotFound { axis: self.axis }.into())
+            };
+        }
+
+        let last = self.values.len() - 1;
+        let neighbors = [pos.saturating_sub(1), pos.min(last)];
+        let distance = |idx: usize| {
+            let distance = (self.values[idx] - value).abs();
+            match self.axis {
+                Axis::Latitude => distance,
+                Axis::Longitude => distance.min(360.0 - distance),
+            }
+        };
+        // For periodic longitude, the ends can also be the closest values.
+        let endpoints = (self.axis == Axis::Longitude).then_some([0, last]);
+        let mut best = neighbors[0];
+        let mut best_distance = distance(best);
+        for candidate in neighbors
+            .into_iter()
+            .skip(1)
+            .chain(endpoints.into_iter().flatten())
+        {
+            let d = distance(candidate);
+            if d < best_distance || (d == best_distance && candidate < best) {
+                best = candidate;
+                best_distance = d;
+            }
+        }
+        Ok(best)
+    }
+}
+
+fn point_index(
+    values: &[f64],
+    axis: Axis,
+    value: f64,
+    mode: MatchMode,
+) -> Result<usize, CoordinateError> {
+    validate_point_value(axis, value)?;
+    ValidatedAxis::new(values, axis)?.index_at(value, mode)
 }
 
 fn validate_bounds(axis: Axis, low: f64, high: f64) -> Result<(), CoordinateError> {
@@ -551,6 +672,20 @@ fn validate_bounds(axis: Axis, low: f64, high: f64) -> Result<(), CoordinateErro
         return Err(SelectionError::InvalidBBox.into());
     }
     Ok(())
+}
+
+fn validate_point_value(axis: Axis, value: f64) -> Result<(), CoordinateError> {
+    if !value.is_finite() || !axis.contains(value) {
+        return Err(SelectionError::PointOutOfRange { axis }.into());
+    }
+    Ok(())
+}
+
+fn insertion_point(order: AxisOrder, values: &[f64], value: f64) -> usize {
+    match order {
+        AxisOrder::Ascending => values.partition_point(|&candidate| candidate < value),
+        AxisOrder::Descending => values.partition_point(|&candidate| candidate > value),
+    }
 }
 
 fn range_inside(order: AxisOrder, values: &[f64], low: f64, high: f64) -> Option<IndexRange> {
@@ -998,5 +1133,100 @@ mod tests {
             assert!(!message.contains("://"));
             assert!(!message.contains('%'));
         }
+    }
+
+    #[test]
+    fn nearest_latitude_handles_ascending_descending_clamping_and_ties() {
+        let asc = [-1.0, 0.0, 1.0, 2.0];
+        assert_eq!(select_nearest_latitude(&asc, -5.0).unwrap(), 0);
+        assert_eq!(select_nearest_latitude(&asc, 9.0).unwrap(), 3);
+        assert_eq!(select_nearest_latitude(&asc, 0.4).unwrap(), 1);
+        assert_eq!(select_nearest_latitude(&asc, 0.6).unwrap(), 2);
+        // Equidistant tie picks smaller source index (1 over 2).
+        assert_eq!(select_nearest_latitude(&asc, 0.5).unwrap(), 1);
+
+        let desc = [2.0, 1.0, 0.0, -1.0];
+        assert_eq!(select_nearest_latitude(&desc, 5.0).unwrap(), 0);
+        assert_eq!(select_nearest_latitude(&desc, -5.0).unwrap(), 3);
+        assert_eq!(select_nearest_latitude(&desc, 0.6).unwrap(), 1);
+        assert_eq!(select_nearest_latitude(&desc, 0.4).unwrap(), 2);
+        // Descending equidistant tie still picks smaller source index (1 over 2).
+        assert_eq!(select_nearest_latitude(&desc, 0.5).unwrap(), 1);
+
+        assert_eq!(select_nearest_latitude(&[34.25], 10.0).unwrap(), 0);
+        assert_eq!(
+            select_nearest_latitude(&asc, 90.1),
+            Err(SelectionError::PointOutOfRange {
+                axis: Axis::Latitude
+            }
+            .into())
+        );
+        assert_eq!(
+            select_nearest_latitude(&asc, f64::NAN),
+            Err(SelectionError::PointOutOfRange {
+                axis: Axis::Latitude
+            }
+            .into())
+        );
+    }
+
+    #[test]
+    fn nearest_longitude_handles_periodic_seam_and_ties() {
+        // 0.25 degree global grid [-180.0, ..., 179.75]
+        let mut axis = Vec::with_capacity(1440);
+        for i in 0..1440 {
+            axis.push(-180.0 + (i as f64) * 0.25);
+        }
+        assert_eq!(select_nearest_longitude(&axis, 179.9).unwrap(), 0);
+        assert_eq!(select_nearest_longitude(&axis, 179.85).unwrap(), 1439);
+        // Exact seam midpoint between 179.75 (idx 1439) and -180.0 (idx 0): picks idx 0.
+        assert_eq!(select_nearest_longitude(&axis, 179.875).unwrap(), 0);
+
+        let symmetric = [-179.75, 0.0, 179.75];
+        assert_eq!(select_nearest_longitude(&symmetric, -180.0).unwrap(), 0);
+        assert_eq!(select_nearest_longitude(&symmetric, -179.9).unwrap(), 0);
+        assert_eq!(select_nearest_longitude(&symmetric, 179.9).unwrap(), 2);
+
+        let desc = [179.75, 0.0, -180.0];
+        assert_eq!(select_nearest_longitude(&desc, 179.9).unwrap(), 2);
+        assert_eq!(select_nearest_longitude(&desc, 179.875).unwrap(), 0);
+
+        assert_eq!(
+            select_nearest_longitude(&symmetric, 180.0),
+            Err(SelectionError::PointOutOfRange {
+                axis: Axis::Longitude
+            }
+            .into())
+        );
+    }
+
+    #[test]
+    fn validated_axes_preserve_ties_and_standalone_lookups_validate_axes() {
+        let latitude = ValidatedAxis::new(&[4.0, 2.0, -0.0, -2.0], Axis::Latitude).unwrap();
+        assert_eq!(latitude.select(0.0, MatchMode::Exact), Ok(2));
+        assert_eq!(latitude.select(3.0, MatchMode::Nearest), Ok(0));
+        assert_eq!(latitude.select(1.0, MatchMode::Nearest), Ok(1));
+        let longitude = ValidatedAxis::new(&[179.0, 0.0, -180.0], Axis::Longitude).unwrap();
+        assert_eq!(longitude.select(179.5, MatchMode::Nearest), Ok(0));
+        assert_eq!(longitude.select(179.75, MatchMode::Nearest), Ok(2));
+
+        let malformed = [1.0, 0.0, 2.0];
+        let error = LayoutError::NotStrictlyMonotonic {
+            axis: Axis::Latitude,
+        }
+        .into();
+        assert_eq!(select_latitude_point(&malformed, 1.0), Err(error));
+        assert_eq!(select_nearest_latitude(&malformed, 1.0), Err(error));
+    }
+
+    #[test]
+    fn select_point_with_mode_dispatches_exact_and_nearest() {
+        let lat = [1.0, 0.0, -1.0];
+        let lon = [-180.0, 0.0, 179.5];
+        assert!(select_point_with_mode(&lat, &lon, 0.2, 179.8, MatchMode::Exact).is_err());
+        assert_eq!(
+            select_point_with_mode(&lat, &lon, 0.2, 179.8, MatchMode::Nearest).unwrap(),
+            GridPoint { row: 1, column: 0 }
+        );
     }
 }

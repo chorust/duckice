@@ -7,8 +7,8 @@ use duckice_core::catalog::{Catalog, CatalogEntry, CatalogError, VariableHint};
 use duckice_core::runtime::RuntimeError;
 
 use crate::abi::{
-    Batch, Column, CopiedRequest, COLUMN_VARCHAR, COLUMN_VARCHAR_LIST, ERROR_CATALOG,
-    ERROR_SOURCE, OP_CATALOG, OP_VARIABLES,
+    Batch, Column, CopiedRequest, COLUMN_VARCHAR, COLUMN_VARCHAR_LIST, ERROR_CATALOG, ERROR_SOURCE,
+    OP_CATALOG, OP_VARIABLES,
 };
 use crate::execution::{start_with_producer, BatchInput, ScanError, ScanInner};
 
@@ -217,13 +217,19 @@ fn catalog_batch(entries: &[CatalogEntry]) -> BatchInput {
         .iter()
         .map(|entry| entry.collection_id.as_deref())
         .collect();
-    let versions: Vec<Option<&str>> = entries.iter().map(|entry| entry.version.as_deref()).collect();
+    let versions: Vec<Option<&str>> = entries
+        .iter()
+        .map(|entry| entry.version.as_deref())
+        .collect();
     let titles: Vec<Option<&str>> = entries.iter().map(|entry| entry.title.as_deref()).collect();
     let repo_uris: Vec<Option<&str>> = entries
         .iter()
         .map(|entry| entry.repo_uri.as_deref())
         .collect();
-    let licenses: Vec<Option<&str>> = entries.iter().map(|entry| entry.license.as_deref()).collect();
+    let licenses: Vec<Option<&str>> = entries
+        .iter()
+        .map(|entry| entry.license.as_deref())
+        .collect();
     let grid_hints: Vec<Option<&str>> = entries
         .iter()
         .map(|entry| entry.grid_hint.as_deref())
@@ -264,7 +270,10 @@ fn catalog_batch(entries: &[CatalogEntry]) -> BatchInput {
         .iter()
         .map(|entry| Some(entry.status.as_str()))
         .collect();
-    let reasons: Vec<Option<&str>> = entries.iter().map(|entry| entry.reason.as_deref()).collect();
+    let reasons: Vec<Option<&str>> = entries
+        .iter()
+        .map(|entry| entry.reason.as_deref())
+        .collect();
     for values in [&statuses, &reasons] {
         push_varchar(&mut columns, &mut varchar, &mut validities, n, values);
     }
@@ -293,7 +302,10 @@ fn variables_batch(hints: &[VariableHint]) -> BatchInput {
     let variable: Vec<Option<&str>> = hints.iter().map(|hint| hint.variable.as_deref()).collect();
     push_varchar(&mut columns, &mut varchar, &mut validities, n, &variable);
 
-    let lists: Vec<&[String]> = hints.iter().map(|hint| hint.dimensions.as_slice()).collect();
+    let lists: Vec<&[String]> = hints
+        .iter()
+        .map(|hint| hint.dimensions.as_slice())
+        .collect();
     let child = push_varchar_list(&mut columns, &mut list_child, &mut list_offsets, n, &lists);
 
     let units: Vec<Option<&str>> = hints.iter().map(|hint| hint.units.as_deref()).collect();

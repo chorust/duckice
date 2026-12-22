@@ -1,6 +1,6 @@
 # DuckIce
 
-DuckIce is a read-only DuckDB extension for querying versioned Icechunk forecast arrays. It provides direct point and bounding-box reads, multi-region reads with DuckDB Spatial, and explicit STAC catalog discovery.
+DuckIce is a read-only DuckDB extension for querying versioned Icechunk forecast arrays. It provides point, batch-point, bounding-box, and multi-region reads, with either single-variable results or a multi-variable wide table. STAC catalog discovery is opt-in.
 
 - [Architecture](ARCHITECTURE.md)
 - [SQL reference and design](docs/duckice-design.md)
@@ -10,7 +10,7 @@ DuckIce is a read-only DuckDB extension for querying versioned Icechunk forecast
 
 ## GitHub releases
 
-The release workflow builds separate Linux ARM64 binaries for DuckDB v1.5.4, v1.5.5, v1.5.6 and v2.0.0. Each binary is built against the corresponding DuckDB source and tested with the matching official CLI and signed Spatial extension. The release job requires every version to pass offline regression and the two public GFS benchmarks before publishing the ZIP and gzip packages, `manifest.json`, and `SHA256SUMS`.
+The release workflow builds separate Linux ARM64 binaries for DuckDB v1.5.4, v1.5.5, v1.5.6 and v2.0.0. Each binary is built against the corresponding DuckDB source and tested with the matching official CLI and signed Spatial extension. The release job requires every version to pass offline regression and all configured public GFS benchmarks before publishing the ZIP and gzip packages, `manifest.json`, and `SHA256SUMS`.
 
 Choose the package whose DuckDB version matches `duckdb --version`. The `v0.1.2` release includes Linux ARM64 packages for DuckDB v1.5.4, v1.5.5, v1.5.6 and v2.0.0 and can be loaded as follows (example for v2.0.0). [GitHub Releases](https://github.com/chorust/duckice/releases)
 
@@ -84,8 +84,14 @@ A collection ID can then be used as the `source` argument to either read functio
 
 `read_icechunk_regions` accepts 1–4096 unique region IDs and standard 2D Polygon or MultiPolygon WKB in `grid_lonlat` coordinates. It uses planar `covers` semantics: outer and hole boundaries are included, points inside holes are excluded, and overlapping regions retain separate `region_id` rows while sharing the underlying chunk read. It does not reproject geometries or wrap across the longitude seam. See the [quickstart](specs/001-read-icechunk/quickstart.md#重叠区域) for a runnable example.
 
+## Batch points and multi-variable wide reads
+
+`read_icechunk` accepts `points := STRUCT(id VARCHAR, latitude DOUBLE, longitude DOUBLE)[]` (1–4096 unique non-blank IDs) alongside optional `match := 'nearest' | 'exact'` (default `'nearest'` for `points`, `'exact'` for single-point `latitude`/`longitude`). Nearest matching uses absolute latitude distance and 360° periodic longitude distance (ties select the smaller source index). Stations sharing a grid cell or logical chunk decode once while emitting separate rows with `point_id`, `requested_latitude`, `requested_longitude`, and actual source `latitude`/`longitude`.
+
+Both `read_icechunk` and `read_icechunk_regions` accept `variables := VARCHAR[]` (1–64 names, mutually exclusive with `variable`). Passing `variables` switches the output to a wide schema that replaces `variable`, `units`, and `value` with one nullable `FLOAT` column per requested variable in order, validating all variables against the shared 4-D coordinate axes before reading variable chunks. Per-variable chunk/shard shapes may differ. See [specs/002-batch-points-multivariable/contracts/sql-interface.md](specs/002-batch-points-multivariable/contracts/sql-interface.md) for the full schema matrix and reserved column rules.
+
 ## Scope and constraints
 
-The current reader supports read-only Icechunk v2 repositories over anonymous HTTPS, explicit snapshots or the `main` tip resolved once per execution, single float32 four-dimensional variables, exact UTC initialization time and exact grid coordinates. It rejects unsupported codecs, layouts, URI schemes, ambiguous catalog sources, and over-budget geometry before storage access. Ordinary SQL filters are not promised to push down into storage reads.
+The current reader supports read-only Icechunk v2 repositories over anonymous HTTPS, explicit snapshots or the `main` tip resolved once per execution, single (`variable`) or same-grid multi-variable (`variables`, 1–64) float32 four-dimensional arrays, exact UTC initialization time, exact/nearest grid points, bounding boxes, and planar multi-region reads. Binding checks source parameters, reserved column names, and input budgets offline. Execution checks layouts, codecs, and scan budgets before requesting variable chunks. Ordinary SQL filters may run after storage reads.
 
 The public benchmark uses NOAA Global Forecast System data served through Dynamical's STAC and Icechunk repositories. Follow the upstream dataset terms and attribution when using or redistributing data; DuckIce does not relicense the forecast data.

@@ -18,31 +18,21 @@ use zarrs_chunk_grid::ArraySubset;
 
 use crate::array::{DataArray, LayoutError};
 use crate::blocks::{
-    block_input_bytes, chunks_per_shard, plan_blocks_with_budget, BlockError, BlockPlan,
-    BlockSelection, GridPoint, GridShape,
+    chunks_per_shard, minimum_block_point_bytes, plan_blocks_with_budget, table_bytes, BlockError,
+    BlockPlan, BlockSelection, GridPoint, GridShape,
 };
 use crate::coordinates::{
-    select_bbox, select_init_time, select_lead_times, select_point, validate_latitude,
-    validate_longitude, BBox, CoordinateError, GridWindow, LeadTimeMatch,
+    matching_lead_times, select_init_time, validate_latitude, validate_longitude, Axis, BBox,
+    CoordinateError, LeadTimeMatch, MatchMode, ValidatedAxis,
 };
-use crate::membership::MAX_MEMBERSHIP_BYTES;
+use crate::membership::{
+    build_point_membership_with_budget, MembershipError, MAX_MEMBERSHIP_BYTES,
+};
 use crate::runtime::{Execution, RuntimeError};
 use crate::session::{redact, OpenRepository, SessionError, Version};
 
 /// Decoded variable bytes plus buffers may not exceed this per execution.
 pub const MAX_DECODE_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
-
-/// One output row of `read_icechunk` (without `region_id`, which M2 appends).
-#[derive(Clone, Debug, PartialEq)]
-pub struct OutputRow {
-    pub lead_time_sec: i64,
-    pub valid_time_micros: i64,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub value: Option<f32>,
-    /// `Some` for `read_icechunk_regions`, `None` for point/bbox scans.
-    pub region_id: Option<String>,
-}
 
 /// Request-level error: the union of every upstream error with its FFI code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,101 +100,309 @@ impl From<RuntimeError> for ReaderError {
         Self::Runtime(error.to_string())
     }
 }
+impl From<MembershipError> for ReaderError {
+    fn from(error: MembershipError) -> Self {
+        Self::Budget(error.to_string())
+    }
+}
 
-/// Spatial selection accepted by the reader.
+/// Station metadata preserved alongside resolved source coordinates.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Selection {
+pub struct PointMeta {
+    pub id: String,
+    pub requested_lat: f64,
+    pub requested_lon: f64,
+}
+
+/// Spatial selection accepted by [`MultiReader`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum MultiSelection {
     Point {
         lat: f64,
         lon: f64,
+        mode: MatchMode,
     },
     Bbox(BBox),
-    /// Region scan: the membership table (grid point -> region indices) and
-    /// the region ids in list order. Built by `crate::membership` on the
-    /// calling thread before the async read starts.
     Regions {
         membership: crate::membership::Membership,
         region_ids: Vec<String>,
     },
+    Points {
+        points: Vec<PointMeta>,
+        mode: MatchMode,
+    },
 }
 
-/// Immutable result of the planning phase, shared by all decode tasks.
-pub struct Plan {
-    pub init_index: u64,
-    pub init_micros: i64,
-    pub leads: Vec<LeadTimeMatch>,
-    pub latitude: Vec<(u64, f64)>,
-    pub longitude: Vec<(u64, f64)>,
-    pub blocks: BlockPlan,
-    /// `Some` for region scans: every (lat, lon) point with its region set.
-    pub membership: Option<crate::membership::Membership>,
-    pub region_ids: Vec<String>,
-}
-
-/// Per-execution read statistics (SC-005 accounting).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReadStats {
-    /// Logical chunk tasks that were decoded (each exactly once).
-    pub decoded_chunks: usize,
-    /// Decoded f32 elements held for output.
-    pub decoded_elements: usize,
-    /// Requests dispatched through the transport during this execution.
-    pub dispatched_requests: u64,
-    /// Peak bytes accounted against [`MAX_DECODE_BUFFER_BYTES`].
-    pub peak_buffer_bytes: u64,
-}
-
-/// Query parameters shared by point, bbox, and region reads.
+/// Query parameters for multi-variable and/or batch-point columnar reads.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ReadQuery<'a> {
-    pub variable: &'a str,
+pub struct MultiReadQuery<'a> {
+    pub variables: &'a [String],
     pub init_micros: i64,
     pub min_lead_sec: i64,
     pub max_lead_sec: i64,
-    pub selection: &'a Selection,
+    pub selection: &'a MultiSelection,
 }
 
-/// Pre-decoded latitude/longitude axes returned by [`Reader::read_axes`].
-pub struct GridAxes {
-    pub latitude: Vec<(u64, f64)>,
-    pub longitude: Vec<(u64, f64)>,
+/// Dense columnar result buffer produced by [`MultiReader::read_all`].
+///
+/// Avoids per-row heap allocations: each variable owns one contiguous
+/// `Vec<f32>` of length `row_count` and one validity bitmap (`1` = valid) of
+/// length `row_count.div_ceil(8)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnarResult {
+    pub repo_uri: String,
+    pub snapshot_id: String,
+    pub variables: Vec<String>,
+    pub units: Vec<Option<String>>,
+    pub init_micros: i64,
+    pub row_count: usize,
+    pub lead_time_sec: Vec<i64>,
+    pub valid_time_micros: Vec<i64>,
+    pub latitude: Vec<f64>,
+    pub longitude: Vec<f64>,
+    pub region_ids: Vec<String>,
+    pub points: Vec<PointMeta>,
+    /// Index into `region_ids` (for `Regions`) or `points` (for `Points`); empty otherwise.
+    pub entity_indices: Vec<u32>,
+    /// Per-variable value columns, each of length `row_count`.
+    pub values: Vec<Vec<f32>>,
+    /// Per-variable validity bitmaps (1 = valid), each `row_count.div_ceil(8)` bytes.
+    pub validities: Vec<Vec<u8>>,
 }
 
-/// The reader for one execution.
-pub struct Reader<S>
+struct PlannedVariable<S>
 where
     S: AsyncReadableStorageTraits + 'static,
 {
     data: DataArray<S>,
     shape: GridShape,
     chunk_shape: GridShape,
-    plan: Plan,
-    units: Option<String>,
-    repo_uri: String,
-    snapshot_id: String,
-    decode_work_bytes: u64,
+    blocks: BlockPlan,
 }
 
-impl<S> Reader<S>
+/// The source points in grid order and the rows that each point contributes
+/// to every lead. Entity indices and offsets are only needed for attribution.
+#[derive(Default)]
+struct SpatialPlan {
+    points: Vec<GridPoint>,
+    offsets: Vec<usize>,
+    latitude: Vec<f64>,
+    longitude: Vec<f64>,
+    entities: Vec<u32>,
+}
+
+impl SpatialPlan {
+    fn bytes(
+        point_count: usize,
+        rows_per_lead: usize,
+        attributed: bool,
+    ) -> Result<u64, BlockError> {
+        let point_bytes = table_bytes::<GridPoint>(point_count)?;
+        let coord_bytes = table_bytes::<[f64; 2]>(rows_per_lead)?;
+        let entity_bytes = if attributed {
+            table_bytes::<usize>(point_count)?
+                .checked_add(table_bytes::<u32>(rows_per_lead)?)
+                .ok_or(BlockError::Budget)?
+        } else {
+            0
+        };
+        point_bytes
+            .checked_add(coord_bytes)
+            .and_then(|bytes| bytes.checked_add(entity_bytes))
+            .ok_or(BlockError::Budget)
+    }
+
+    fn accounted_bytes(&self) -> Result<u64, BlockError> {
+        Self::bytes(
+            self.points.len(),
+            self.latitude.len(),
+            !self.offsets.is_empty(),
+        )
+    }
+
+    fn with_capacity(point_count: usize, rows_per_lead: usize, attributed: bool) -> Self {
+        Self {
+            points: Vec::with_capacity(point_count),
+            offsets: if attributed {
+                Vec::with_capacity(point_count)
+            } else {
+                Vec::new()
+            },
+            latitude: Vec::with_capacity(rows_per_lead),
+            longitude: Vec::with_capacity(rows_per_lead),
+            entities: if attributed {
+                Vec::with_capacity(rows_per_lead)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn select(
+        selection: &MultiSelection,
+        latitude: ValidatedAxis<'_>,
+        longitude: ValidatedAxis<'_>,
+        has_leads: bool,
+        max_bytes: u64,
+    ) -> Result<Self, ReaderError> {
+        let resolved_point = |lat, lon, mode| -> Result<(u64, u64), CoordinateError> {
+            let row = latitude.select(lat, mode)?;
+            let col = longitude.select(lon, mode)?;
+            Ok((row as u64, col as u64))
+        };
+        let lats = latitude.values();
+        let lons = longitude.values();
+        match selection {
+            MultiSelection::Point { lat, lon, mode } => {
+                let (row, col) = resolved_point(*lat, *lon, *mode)?;
+                if !has_leads {
+                    return Ok(Self::default());
+                }
+                max_bytes
+                    .checked_sub(Self::bytes(1, 1, false)?)
+                    .ok_or(BlockError::Budget)?;
+                Ok(Self {
+                    points: vec![GridPoint::new(row, col)],
+                    latitude: vec![lats[row as usize]],
+                    longitude: vec![lons[col as usize]],
+                    ..Self::default()
+                })
+            }
+            MultiSelection::Bbox(bbox) if has_leads => {
+                let Some(rows) = latitude.range(bbox.south(), bbox.north()) else {
+                    return Ok(Self::default());
+                };
+                let Some(columns) = longitude.range(bbox.west(), bbox.east()) else {
+                    return Ok(Self::default());
+                };
+                let point_count = rows
+                    .len()
+                    .checked_mul(columns.len())
+                    .ok_or(BlockError::Budget)?;
+                let spatial_bytes = Self::bytes(point_count, point_count, false)?;
+                let planner_bytes = minimum_block_point_bytes(point_count)?;
+                max_bytes
+                    .checked_sub(spatial_bytes)
+                    .and_then(|bytes| bytes.checked_sub(planner_bytes))
+                    .ok_or(BlockError::Budget)?;
+                let mut spatial = Self::with_capacity(point_count, point_count, false);
+                for row in rows {
+                    for col in columns {
+                        spatial.points.push(GridPoint::new(row as u64, col as u64));
+                        spatial.latitude.push(lats[row]);
+                        spatial.longitude.push(lons[col]);
+                    }
+                }
+                Ok(spatial)
+            }
+            MultiSelection::Regions { membership, .. } if has_leads => {
+                Self::attributed(&membership.points, lats, lons, max_bytes)
+            }
+            MultiSelection::Points { points, mode } => {
+                let mut indices = points
+                    .iter()
+                    .map(|point| resolved_point(point.requested_lat, point.requested_lon, *mode));
+                if !has_leads {
+                    indices.try_for_each(|index| index.map(|_| ()))?;
+                    return Ok(Self::default());
+                }
+                let resolved_bytes = table_bytes::<(u64, u64)>(points.len())?;
+                let membership_budget = max_bytes
+                    .checked_sub(resolved_bytes)
+                    .ok_or(BlockError::Budget)?;
+                let mut resolved = Vec::with_capacity(points.len());
+                for index in indices {
+                    resolved.push(index?);
+                }
+                let membership = build_point_membership_with_budget(&resolved, membership_budget)?;
+                drop(resolved);
+                let attribution_budget = max_bytes
+                    .checked_sub(membership.accounted_bytes())
+                    .ok_or(BlockError::Budget)?;
+                Self::attributed(&membership.points, lats, lons, attribution_budget)
+            }
+            MultiSelection::Bbox(_) | MultiSelection::Regions { .. } => Ok(Self::default()),
+        }
+    }
+
+    fn attributed(
+        points: &BTreeMap<(u64, u64), Vec<u32>>,
+        latitude: &[f64],
+        longitude: &[f64],
+        max_bytes: u64,
+    ) -> Result<Self, ReaderError> {
+        let rows_per_lead = points
+            .values()
+            .try_fold(0usize, |rows, ids| rows.checked_add(ids.len()))
+            .ok_or(BlockError::Budget)?;
+        max_bytes
+            .checked_sub(Self::bytes(points.len(), rows_per_lead, true)?)
+            .ok_or(BlockError::Budget)?;
+        let mut spatial = Self::with_capacity(points.len(), rows_per_lead, true);
+        for (&(row, col), ids) in points {
+            spatial.points.push(GridPoint::new(row, col));
+            spatial.offsets.push(spatial.entities.len());
+            spatial
+                .latitude
+                .extend(std::iter::repeat_n(latitude[row as usize], ids.len()));
+            spatial
+                .longitude
+                .extend(std::iter::repeat_n(longitude[col as usize], ids.len()));
+            spatial.entities.extend_from_slice(ids);
+        }
+        Ok(spatial)
+    }
+
+    fn point_rows(&self, point: GridPoint) -> Option<std::ops::Range<usize>> {
+        let pos = self.points.binary_search(&point).ok()?;
+        if self.offsets.is_empty() {
+            Some(pos..pos + 1)
+        } else {
+            let end = self
+                .offsets
+                .get(pos + 1)
+                .copied()
+                .unwrap_or(self.latitude.len());
+            Some(self.offsets[pos]..end)
+        }
+    }
+}
+
+/// Multi-variable / batch-point reader sharing one repository open and one
+/// read of all four coordinate arrays.
+pub struct MultiReader<S>
 where
     S: AsyncReadableStorageTraits + 'static,
 {
-    /// Plan the read: open coordinates and the variable, validate layouts,
-    /// resolve the init instant, the lead window and the spatial selection.
+    variables: Vec<PlannedVariable<S>>,
+    repo_uri: String,
+    snapshot_id: String,
+    init_index: u64,
+    init_micros: i64,
+    leads: Vec<LeadTimeMatch>,
+    spatial: SpatialPlan,
+    row_count: usize,
+    region_ids: Vec<String>,
+    points: Vec<PointMeta>,
+    projected_buffer_bytes: u64,
+}
+
+impl<S> MultiReader<S>
+where
+    S: AsyncReadableStorageTraits + 'static,
+{
     pub async fn plan(
         repo: &OpenRepository,
         store: Arc<S>,
-        query: &ReadQuery<'_>,
+        query: &MultiReadQuery<'_>,
     ) -> Result<Self, ReaderError> {
         Self::plan_inner(repo, store, query, None).await
     }
 
-    /// Plan using already-decoded coordinate axes (region scans decode the
-    /// axes first to build membership on the calling thread).
     pub async fn plan_with_axes(
         repo: &OpenRepository,
         store: Arc<S>,
-        query: &ReadQuery<'_>,
+        query: &MultiReadQuery<'_>,
         axes: &GridAxes,
     ) -> Result<Self, ReaderError> {
         Self::plan_inner(repo, store, query, Some(axes)).await
@@ -213,9 +411,12 @@ where
     async fn plan_inner(
         repo: &OpenRepository,
         store: Arc<S>,
-        query: &ReadQuery<'_>,
+        query: &MultiReadQuery<'_>,
         predecoded_axes: Option<&GridAxes>,
     ) -> Result<Self, ReaderError> {
+        if query.variables.is_empty() {
+            return Err(LayoutError::new("", "at least one variable is required").into());
+        }
         let init = crate::array::open_coordinate(Arc::clone(&store), "init_time").await?;
         let lead = crate::array::open_coordinate(Arc::clone(&store), "lead_time").await?;
         let (lat_shape, lon_shape, lat_values, lon_values) = match predecoded_axes {
@@ -238,160 +439,151 @@ where
                     crate::array::open_coordinate(Arc::clone(&store), "longitude").await?;
                 let lat_values = read_f64(&latitude.array).await?;
                 let lon_values = read_f64(&longitude.array).await?;
-                validate_latitude(&lat_values)?;
-                validate_longitude(&lon_values)?;
                 (latitude.shape, longitude.shape, lat_values, lon_values)
             }
         };
+        let latitude = ValidatedAxis::new(&lat_values, Axis::Latitude)?;
+        let longitude = ValidatedAxis::new(&lon_values, Axis::Longitude)?;
         let coordinates = [init.shape.clone(), lead.shape.clone(), lat_shape, lon_shape];
-        let data =
-            crate::array::open_data(Arc::clone(&store), query.variable, &coordinates).await?;
-        let units = data.units.clone();
 
-        let init_values = read_i64(&init.array).await?;
+        let variable_count = query.variables.len();
+        let data_array_bytes = table_bytes::<DataArray<S>>(variable_count)?;
+        let variable_plan_bytes = table_bytes::<PlannedVariable<S>>(variable_count)?;
+        let mut remaining_task_budget = MAX_MEMBERSHIP_BYTES
+            .checked_sub(data_array_bytes)
+            .and_then(|bytes| bytes.checked_sub(variable_plan_bytes))
+            .ok_or(BlockError::Budget)?;
+        // Validate every variable against the shared coordinates before taking
+        // an empty-selection shortcut or reading any variable data blocks.
+        let mut data_arrays = Vec::with_capacity(variable_count);
+        for var_name in query.variables {
+            let data = crate::array::open_data(Arc::clone(&store), var_name, &coordinates).await?;
+            data_arrays.push(data);
+        }
+
+        let init_match = select_init_time(&read_i64(&init.array).await?, query.init_micros)?;
         let lead_values = read_f64(&lead.array).await?;
-        let init_match = select_init_time(&init_values, query.init_micros)?;
-        let leads = select_lead_times(&lead_values, query.min_lead_sec, query.max_lead_sec)?;
-
-        type AxisSelection = Vec<(u64, f64)>;
-        let (lat_sel, lon_sel, membership, region_ids): (
-            AxisSelection,
-            AxisSelection,
-            Option<crate::membership::Membership>,
-            Vec<String>,
-        ) = match query.selection {
-            Selection::Point { lat, lon } => {
-                let point = select_point(&lat_values, &lon_values, *lat, *lon)?;
-                (
-                    vec![(point.row as u64, lat_values[point.row])],
-                    vec![(point.column as u64, lon_values[point.column])],
-                    None,
-                    Vec::new(),
-                )
-            }
-            Selection::Bbox(bbox) => match select_bbox(&lat_values, &lon_values, bbox)? {
-                Some(GridWindow { rows, columns }) => (
-                    rows.into_iter()
-                        .map(|i| (i as u64, lat_values[i]))
-                        .collect(),
-                    columns
-                        .into_iter()
-                        .map(|i| (i as u64, lon_values[i]))
-                        .collect(),
-                    None,
-                    Vec::new(),
-                ),
-                None => (Vec::new(), Vec::new(), None, Vec::new()),
-            },
-            Selection::Regions {
+        let matched_leads =
+            matching_lead_times(&lead_values, query.min_lead_sec, query.max_lead_sec)?;
+        let lead_count = matched_leads
+            .clone()
+            .try_fold(0usize, |count, lead| lead.map(|_| count + 1))?;
+        let lead_bytes = table_bytes::<LeadTimeMatch>(lead_count)?;
+        let input_lead_bytes = table_bytes::<u64>(lead_count)?;
+        remaining_task_budget = remaining_task_budget
+            .checked_sub(lead_bytes)
+            .and_then(|bytes| bytes.checked_sub(input_lead_bytes))
+            .ok_or(BlockError::Budget)?;
+        let (region_ids, points): (&[String], &[PointMeta]) = match query.selection {
+            MultiSelection::Regions {
                 membership,
                 region_ids,
             } => {
-                if membership.accounted_bytes() > MAX_MEMBERSHIP_BYTES / 2 {
-                    return Err(BlockError::Budget.into());
-                }
-                let (lats, lons) = match predecoded_axes {
-                    Some(axes) => (axes.latitude.clone(), axes.longitude.clone()),
-                    None => {
-                        let mut lats: AxisSelection = Vec::new();
-                        let mut lons: AxisSelection = Vec::new();
-                        for (lat, lon) in membership.points.keys() {
-                            if !lats.iter().any(|(i, _)| i == lat) {
-                                lats.push((*lat, lat_values[*lat as usize]));
-                            }
-                            if !lons.iter().any(|(i, _)| i == lon) {
-                                lons.push((*lon, lon_values[*lon as usize]));
-                            }
-                        }
-                        (lats, lons)
-                    }
-                };
-                (lats, lons, Some(membership.clone()), region_ids.clone())
+                remaining_task_budget = remaining_task_budget
+                    .checked_sub(membership.accounted_bytes())
+                    .ok_or(BlockError::Budget)?;
+                (region_ids, &[])
             }
+            MultiSelection::Points { points, .. } => (&[], points),
+            _ => (&[], &[]),
         };
+        let spatial = SpatialPlan::select(
+            query.selection,
+            latitude,
+            longitude,
+            lead_count != 0,
+            remaining_task_budget,
+        )?;
+        remaining_task_budget = remaining_task_budget
+            .checked_sub(spatial.accounted_bytes()?)
+            .ok_or(BlockError::Budget)?;
+        let row_count = lead_count
+            .checked_mul(spatial.latitude.len())
+            .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?;
+        let active_leads = if row_count == 0 { 0 } else { lead_count };
+        let mut leads = Vec::with_capacity(active_leads);
+        let mut lead_indices = Vec::with_capacity(active_leads);
+        for lead_match in matched_leads.take(active_leads) {
+            let lead_match = lead_match?;
+            lead_indices.push(lead_match.index as u64);
+            leads.push(lead_match);
+        }
+        drop(lead_values);
+        drop(lat_values);
+        drop(lon_values);
 
-        let membership_bytes = membership
-            .as_ref()
-            .map_or(0, |table| table.accounted_bytes() * 2);
-        let point_count = match &membership {
-            _ if leads.is_empty() => 0,
-            Some(table) => table.points.len(),
-            None => lat_sel
-                .len()
-                .checked_mul(lon_sel.len())
-                .ok_or(BlockError::Budget)?,
-        };
-        let task_budget = MAX_MEMBERSHIP_BYTES - membership_bytes;
-        block_input_bytes(point_count, leads.len(), task_budget)?;
-        let points: Vec<GridPoint> = match &membership {
-            _ if point_count == 0 => Vec::new(),
-            Some(table) => table
-                .points
-                .keys()
-                .map(|(lat, lon)| GridPoint::new(*lat, *lon))
-                .collect(),
-            None => lat_sel
+        let repo_uri = repo.repo_uri().to_owned();
+        let snapshot_id = repo.snapshot_id().to_string();
+        let result_bytes = ResultLayout {
+            row_count,
+            lead_count,
+            repo_uri: &repo_uri,
+            snapshot_id: &snapshot_id,
+            region_ids,
+            points,
+        }
+        .estimate(
+            data_arrays
                 .iter()
-                .flat_map(|(lat, _)| {
-                    lon_sel
-                        .iter()
-                        .map(move |(lon, _)| GridPoint::new(*lat, *lon))
-                })
-                .collect(),
-        };
-        let shape = GridShape::from_slice(&data.shape.shape)
-            .ok_or_else(|| LayoutError::new(query.variable, "shape is not four-dimensional"))?;
-        let outer = chunk_shape_of(&data)?;
-        let inner = shard_shape_of(&data)?;
-        let chunk_shape = inner.unwrap_or(outer);
-        let shard_shape = inner.map(|_| outer);
-        let blocks = plan_blocks_with_budget(
-            &BlockSelection {
+                .map(|data| (data.name.as_str(), data.units.as_deref())),
+            &spatial.entities,
+        )?;
+
+        let mut planned_vars = Vec::with_capacity(variable_count);
+        let mut max_decode_work_bytes = 0;
+        let mut projected_buffer_bytes = check_decode_budget(result_bytes, max_decode_work_bytes)?;
+        for data in data_arrays {
+            let shape = GridShape::from_slice(&data.shape.shape)
+                .ok_or_else(|| LayoutError::new(&data.name, "shape is not four-dimensional"))?;
+            let outer = chunk_shape_of(&data)?;
+            let inner = shard_shape_of(&data)?;
+            let chunk_shape = inner.unwrap_or(outer);
+            let shard_shape = inner.map(|_| outer);
+            if row_count != 0 {
+                // A codec can hold a full logical chunk, the subset and a
+                // scratch copy. A sharded decode also holds the shard index.
+                let chunk_bytes = checked_grid_bytes(chunk_shape, 3 * size_of::<f32>() as u64)?;
+                let index_bytes = shard_shape
+                    .map(|shard| checked_grid_bytes(chunks_per_shard(chunk_shape, shard)?, 3 * 16))
+                    .transpose()?
+                    .unwrap_or(0);
+                let decode_work_bytes = chunk_bytes
+                    .checked_add(index_bytes)
+                    .ok_or_else(|| ReaderError::Budget("decoder buffer size overflow".into()))?;
+                max_decode_work_bytes = max_decode_work_bytes.max(decode_work_bytes);
+                projected_buffer_bytes = check_decode_budget(result_bytes, max_decode_work_bytes)?;
+            }
+            let blocks = plan_variable_blocks(
+                &BlockSelection {
+                    shape,
+                    chunk_shape,
+                    init_index: init_match.index as u64,
+                    lead_indices: &lead_indices,
+                    points: &spatial.points,
+                    shard_shape,
+                },
+                &mut remaining_task_budget,
+            )?;
+            planned_vars.push(PlannedVariable {
+                data,
                 shape,
                 chunk_shape,
-                init_index: init_match.index as u64,
-                lead_indices: &leads
-                    .iter()
-                    .map(|lead| lead.index as u64)
-                    .collect::<Vec<_>>(),
-                points: &points,
-                shard_shape,
-            },
-            task_budget,
-        )?;
-        let decode_work_bytes = if blocks.tasks.is_empty() {
-            0
-        } else {
-            // The codec can hold a full inner block, the subset and a scratch
-            // copy. A sharded decode also holds its physical shard index.
-            let chunk_bytes = checked_grid_bytes(chunk_shape, 3 * size_of::<f32>() as u64)?;
-            let index_bytes = shard_shape
-                .map(|shard| checked_grid_bytes(chunks_per_shard(chunk_shape, shard)?, 3 * 16))
-                .transpose()?
-                .unwrap_or(0);
-            chunk_bytes
-                .checked_add(index_bytes)
-                .ok_or_else(|| ReaderError::Budget("decoder buffer size overflow".into()))?
-        };
+                blocks,
+            });
+        }
 
         Ok(Self {
-            data,
-            shape,
-            chunk_shape,
-            plan: Plan {
-                init_index: init_match.index as u64,
-                init_micros: query.init_micros,
-                leads,
-                latitude: lat_sel,
-                longitude: lon_sel,
-                blocks,
-                membership,
-                region_ids,
-            },
-            units,
-            repo_uri: repo.repo_uri().to_owned(),
-            snapshot_id: repo.snapshot_id().to_string(),
-            decode_work_bytes,
+            variables: planned_vars,
+            repo_uri,
+            snapshot_id,
+            init_index: init_match.index as u64,
+            init_micros: query.init_micros,
+            leads,
+            spatial,
+            row_count,
+            region_ids: region_ids.to_vec(),
+            points: points.to_vec(),
+            projected_buffer_bytes,
         })
     }
 
@@ -417,14 +609,6 @@ where
         })
     }
 
-    pub fn plan_data(&self) -> &Plan {
-        &self.plan
-    }
-
-    pub fn units(&self) -> Option<&str> {
-        self.units.as_deref()
-    }
-
     pub fn repo_uri(&self) -> &str {
         &self.repo_uri
     }
@@ -433,267 +617,308 @@ where
         &self.snapshot_id
     }
 
-    /// Decode every planned chunk exactly once and produce all rows.
-    ///
-    /// Each logical chunk is retrieved with the array subset API, which for a
-    /// sharded array goes through the sharding partial decoder and only
-    /// fetches the inner-chunk byte ranges that intersect the subset. A chunk
-    /// is decoded once no matter how many points or leads it serves. Decoded
-    /// bytes are accounted against [`MAX_DECODE_BUFFER_BYTES`] for the life of
-    /// the call, and every decode holds one of the database-wide permits.
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Decode every planned chunk of every variable once into dense columnar
+    /// buffers, enforcing the database decode permits and 128 MiB budget.
     pub async fn read_all(
         &self,
         execution: &Execution,
-    ) -> Result<(Vec<OutputRow>, ReadStats), ReaderError> {
-        let projected_bytes = self
-            .result_buffer_bytes()?
-            .checked_add(self.decode_work_bytes)
-            .ok_or_else(|| ReaderError::Budget("buffer size overflow".into()))?;
-        if projected_bytes > MAX_DECODE_BUFFER_BYTES {
-            return Err(ReaderError::Budget(format!("decoding and buffering would require {projected_bytes} bytes (limit {MAX_DECODE_BUFFER_BYTES})")));
-        }
+    ) -> Result<(ColumnarResult, ReadStats), ReaderError> {
         let mut stats = ReadStats {
-            peak_buffer_bytes: projected_bytes,
+            peak_buffer_bytes: self.projected_buffer_bytes,
             ..ReadStats::default()
         };
-        // Keyed by (lead seconds, latitude index, longitude index) so a point
-        // or lead that appears in two edge chunks is still emitted once.
-        // Region index 0 doubles as "no region" for point and bbox scans.
-        let mut rows: BTreeMap<(i64, u64, u64, u32), OutputRow> = BTreeMap::new();
-        let options = CodecOptions::default();
-        let chunk_shape = self.chunk_shape;
-        let lead_by_source: BTreeMap<u64, i64> = self
-            .plan
-            .leads
+        let variable_names: Vec<String> =
+            self.variables.iter().map(|v| v.data.name.clone()).collect();
+        let units: Vec<Option<String>> = self
+            .variables
             .iter()
-            .map(|lead| (lead.index as u64, lead.seconds))
+            .map(|v| v.data.units.clone())
             .collect();
-        let lat_by_source: BTreeMap<u64, f64> = self.plan.latitude.iter().copied().collect();
-        let lon_by_source: BTreeMap<u64, f64> = self.plan.longitude.iter().copied().collect();
-        for task in &self.plan.blocks.tasks {
-            let _permit = execution.acquire_decode_permit().await?;
-            let shape = task.shape.to_array();
-            // Decoded bytes actually held for this task. The subset spans all
-            // of the task's leads but only the bounding box of its points on
-            // the lat/lon axes, so the sharding partial decoder fetches just
-            // the intersecting inner-chunk byte ranges. Account that extent.
-            let (lat_lo, lat_hi) = task
-                .points
-                .iter()
-                .fold((u64::MAX, u64::MIN), |(lo, hi), p| {
-                    (lo.min(p.local_lat), hi.max(p.local_lat + 1))
-                });
-            let (lon_lo, lon_hi) = task
-                .points
-                .iter()
-                .fold((u64::MAX, u64::MIN), |(lo, hi), p| {
-                    (lo.min(p.local_lon), hi.max(p.local_lon + 1))
-                });
-            let (lat_lo, lat_hi) = if task.points.is_empty() {
-                (0, shape[2])
-            } else {
-                (lat_lo, lat_hi)
-            };
-            let (lon_lo, lon_hi) = if task.points.is_empty() {
-                (0, shape[3])
-            } else {
-                (lon_lo, lon_hi)
-            };
-            let lat_extent = lat_hi.saturating_sub(lat_lo).min(shape[2]).max(1);
-            let lon_extent = lon_hi.saturating_sub(lon_lo).min(shape[3]).max(1);
-            let extent = [1u64, shape[1].max(1), lat_extent, lon_extent];
-            let elements = extent
-                .iter()
-                .try_fold(1u64, |acc, n| acc.checked_mul(*n))
-                .ok_or_else(|| ReaderError::Budget("chunk size overflow".into()))?;
 
-            // Only the selected init_time slice is read (extent 1 at
-            // `init_index`), all leads of the task, and the bounding box of
-            // the task's points on the lat/lon axes. The bounding box may
-            // include unselected points, but it keeps one decode per chunk
-            // task and the scatter only reads the selected indices.
-            let chunk_offsets = task.offsets(chunk_shape);
-            let mut offsets = chunk_offsets;
-            offsets[0] = self.plan.init_index;
-            offsets[2] += lat_lo;
-            offsets[3] += lon_lo;
-            let end: Vec<u64> = std::iter::zip(offsets, extent)
-                .map(|(o, n)| o + n)
-                .collect();
-            let subset =
-                ArraySubset::new_with_start_end_exc(offsets.to_vec(), end).map_err(|error| {
-                    ReaderError::Layout(LayoutError::new(
-                        &self.data.name,
-                        format!("invalid chunk subset: {error}"),
-                    ))
-                })?;
-            let values: Vec<f32> = self
-                .data
-                .array
-                .async_retrieve_array_subset_opt(&subset, &options)
-                .await
-                .map_err(|error| {
-                    ReaderError::Session(SessionError::Transport(redact(&format!(
-                        "decoding chunk {:?} failed: {error}",
-                        task.key.indices
-                    ))))
-                })?;
-            // Decoded values are laid out as [lead][lat][lon] within the
-            // selected subset (init axis has length 1).
-            let stride_lat = lon_extent as usize;
-            let lat_width = lat_extent as usize;
-            if values.len() as u64 != elements {
-                return Err(ReaderError::Layout(LayoutError::new(
-                    &self.data.name,
-                    format!("decoded {} elements, expected {elements}", values.len()),
-                )));
-            }
-            for lead in &task.leads {
-                let seconds =
-                    lead_by_source
-                        .get(&lead.source_index)
-                        .copied()
-                        .ok_or(ReaderError::Blocks(BlockError::LeadIndexOutOfRange {
+        let mut lead_time_sec = Vec::with_capacity(self.row_count);
+        let mut valid_time_micros_col = Vec::with_capacity(self.row_count);
+        let mut latitude = Vec::with_capacity(self.row_count);
+        let mut longitude = Vec::with_capacity(self.row_count);
+        let mut entity_indices = if self.spatial.entities.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(self.row_count)
+        };
+        let rows_per_lead = self.spatial.latitude.len();
+        for lead in &self.leads {
+            let valid = crate::coordinates::valid_time_micros(self.init_micros, lead.seconds)?;
+            lead_time_sec.extend(std::iter::repeat_n(lead.seconds, rows_per_lead));
+            valid_time_micros_col.extend(std::iter::repeat_n(valid, rows_per_lead));
+            latitude.extend_from_slice(&self.spatial.latitude);
+            longitude.extend_from_slice(&self.spatial.longitude);
+            entity_indices.extend_from_slice(&self.spatial.entities);
+        }
+
+        let validity_bytes = self.row_count.div_ceil(8);
+        let mut all_values = Vec::with_capacity(self.variables.len());
+        let mut all_validities = Vec::with_capacity(self.variables.len());
+        let options = CodecOptions::default();
+
+        for var in &self.variables {
+            let mut col_values = vec![f32::NAN; self.row_count];
+            let mut col_validity = vec![0u8; validity_bytes];
+            for task in &var.blocks.tasks {
+                let _permit = execution.acquire_decode_permit().await?;
+                let shape = task.shape.to_array();
+                let (lat_lo, lat_hi, lon_lo, lon_hi) = task.points.iter().fold(
+                    (u64::MAX, 0, u64::MAX, 0),
+                    |(lat_lo, lat_hi, lon_lo, lon_hi), point| {
+                        (
+                            lat_lo.min(point.local_lat),
+                            lat_hi.max(point.local_lat + 1),
+                            lon_lo.min(point.local_lon),
+                            lon_hi.max(point.local_lon + 1),
+                        )
+                    },
+                );
+                let lat_extent = lat_hi - lat_lo;
+                let lon_extent = lon_hi - lon_lo;
+                let extent = [1u64, shape[1], lat_extent, lon_extent];
+                let elements = extent
+                    .iter()
+                    .try_fold(1u64, |acc, n| acc.checked_mul(*n))
+                    .ok_or_else(|| ReaderError::Budget("chunk size overflow".into()))?;
+                let mut offsets = task.offsets(var.chunk_shape);
+                offsets[0] = self.init_index;
+                offsets[2] += lat_lo;
+                offsets[3] += lon_lo;
+                let end: Vec<u64> = std::iter::zip(offsets, extent)
+                    .map(|(o, n)| o + n)
+                    .collect();
+                let subset = ArraySubset::new_with_start_end_exc(offsets.to_vec(), end).map_err(
+                    |error| {
+                        ReaderError::Layout(LayoutError::new(
+                            &var.data.name,
+                            format!("invalid chunk subset: {error}"),
+                        ))
+                    },
+                )?;
+                let decoded: Vec<f32> = var
+                    .data
+                    .array
+                    .async_retrieve_array_subset_opt(&subset, &options)
+                    .await
+                    .map_err(|error| {
+                        ReaderError::Session(SessionError::Transport(redact(&format!(
+                            "decoding chunk {:?} failed: {error}",
+                            task.key.indices
+                        ))))
+                    })?;
+                if decoded.len() as u64 != elements {
+                    return Err(ReaderError::Layout(LayoutError::new(
+                        &var.data.name,
+                        format!("decoded {} elements, expected {elements}", decoded.len()),
+                    )));
+                }
+                let stride_lat = lon_extent as usize;
+                let lat_width = lat_extent as usize;
+                for lead in &task.leads {
+                    let lead_pos = self
+                        .leads
+                        .binary_search_by_key(&lead.source_index, |matched| matched.index as u64)
+                        .map_err(|_| BlockError::LeadIndexOutOfRange {
                             index: lead.source_index,
-                            len: self.shape.lead_time,
-                        }))?;
-                let valid = crate::coordinates::valid_time_micros(self.plan.init_micros, seconds)?;
-                let lead_base = (lead.local_index as usize) * (lat_width * stride_lat);
-                for point in &task.points {
-                    let value = values[lead_base
-                        + (point.local_lat - lat_lo) as usize * stride_lat
-                        + (point.local_lon - lon_lo) as usize];
-                    let latitude = lat_by_source.get(&point.source.lat).copied().ok_or(
-                        ReaderError::Blocks(BlockError::PointOutOfRange {
-                            point: point.source,
-                            shape: self.shape,
-                        }),
-                    )?;
-                    let longitude = lon_by_source.get(&point.source.lon).copied().ok_or(
-                        ReaderError::Blocks(BlockError::PointOutOfRange {
-                            point: point.source,
-                            shape: self.shape,
-                        }),
-                    )?;
-                    let missing = crate::array::is_missing(value, &self.data.missing_values);
-                    // One row per region the point belongs to; a point in no
-                    // region of a region scan never reaches the plan.
-                    let regions_for_point: &[u32] = match &self.plan.membership {
-                        Some(table) => table
-                            .points
-                            .get(&(point.source.lat, point.source.lon))
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]),
-                        None => &[0],
-                    };
-                    for &region in regions_for_point {
-                        let region_id = self.plan.region_ids.get(region as usize).cloned();
-                        let entry = rows
-                            .entry((seconds, point.source.lat, point.source.lon, region))
-                            .or_insert_with(|| OutputRow {
-                                lead_time_sec: seconds,
-                                valid_time_micros: valid,
-                                latitude,
-                                longitude,
-                                value: None,
-                                region_id,
-                            });
-                        if entry.value.is_none() && !missing {
-                            entry.value = Some(value);
+                            len: var.shape.lead_time,
+                        })?;
+                    let lead_base = (lead.local_index as usize) * (lat_width * stride_lat);
+                    let row_lead_base = lead_pos * rows_per_lead;
+                    for point in &task.points {
+                        let value = decoded[lead_base
+                            + (point.local_lat - lat_lo) as usize * stride_lat
+                            + (point.local_lon - lon_lo) as usize];
+                        if !crate::array::is_missing(value, &var.data.missing_values) {
+                            let point_rows = self.spatial.point_rows(point.source).ok_or(
+                                BlockError::PointOutOfRange {
+                                    point: point.source,
+                                    shape: var.shape,
+                                },
+                            )?;
+                            for offset in point_rows {
+                                let row_idx = row_lead_base + offset;
+                                col_values[row_idx] = value;
+                                col_validity[row_idx / 8] |= 1 << (row_idx % 8);
+                            }
                         }
                     }
                 }
+                stats.decoded_chunks += 1;
+                stats.decoded_elements += decoded.len();
             }
-            stats.decoded_chunks += 1;
-            stats.decoded_elements += values.len();
+            all_values.push(col_values);
+            all_validities.push(col_validity);
         }
-        // Order rows by lead, then by the source order of latitude and
-        // longitude (descending latitude stays descending).
-        let lat_rank: BTreeMap<u64, usize> = self
-            .plan
-            .latitude
-            .iter()
-            .enumerate()
-            .map(|(rank, (index, _))| (*index, rank))
-            .collect();
-        let lon_rank: BTreeMap<u64, usize> = self
-            .plan
-            .longitude
-            .iter()
-            .enumerate()
-            .map(|(rank, (index, _))| (*index, rank))
-            .collect();
-        let mut ordered: Vec<OutputRow> = rows.into_values().collect();
-        ordered.sort_by(|a, b| {
-            let (a_lat, b_lat) = (
-                self.source_index_of(a.latitude, true),
-                self.source_index_of(b.latitude, true),
-            );
-            let (a_lon, b_lon) = (
-                self.source_index_of(a.longitude, false),
-                self.source_index_of(b.longitude, false),
-            );
-            a.lead_time_sec.cmp(&b.lead_time_sec).then_with(|| {
-                lat_rank
-                    .get(&a_lat)
-                    .cmp(&lat_rank.get(&b_lat))
-                    .then_with(|| lon_rank.get(&a_lon).cmp(&lon_rank.get(&b_lon)))
-            })
-        });
-        Ok((ordered, stats))
-    }
 
-    fn result_buffer_bytes(&self) -> Result<u64, ReaderError> {
-        if self.plan.blocks.tasks.is_empty() {
-            return Ok(0);
-        }
+        Ok((
+            ColumnarResult {
+                repo_uri: self.repo_uri.clone(),
+                snapshot_id: self.snapshot_id.clone(),
+                variables: variable_names,
+                units,
+                init_micros: self.init_micros,
+                row_count: self.row_count,
+                lead_time_sec,
+                valid_time_micros: valid_time_micros_col,
+                latitude,
+                longitude,
+                region_ids: self.region_ids.clone(),
+                points: self.points.clone(),
+                entity_indices,
+                values: all_values,
+                validities: all_validities,
+            },
+            stats,
+        ))
+    }
+}
+
+/// Per-execution read statistics (SC-005 accounting).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadStats {
+    /// Logical chunk tasks that were decoded (each exactly once).
+    pub decoded_chunks: usize,
+    /// Decoded f32 elements held for output.
+    pub decoded_elements: usize,
+    /// Requests dispatched through the transport during this execution.
+    pub dispatched_requests: u64,
+    /// Peak bytes accounted against [`MAX_DECODE_BUFFER_BYTES`].
+    pub peak_buffer_bytes: u64,
+}
+
+/// Pre-decoded latitude/longitude axes returned by [`MultiReader::read_axes`].
+pub struct GridAxes {
+    pub latitude: Vec<(u64, f64)>,
+    pub longitude: Vec<(u64, f64)>,
+}
+
+struct ResultLayout<'a> {
+    row_count: usize,
+    lead_count: usize,
+    repo_uri: &'a str,
+    snapshot_id: &'a str,
+    region_ids: &'a [String],
+    points: &'a [PointMeta],
+}
+
+impl ResultLayout<'_> {
+    fn estimate<'a>(
+        &self,
+        mut variables: impl ExactSizeIterator<Item = (&'a str, Option<&'a str>)>,
+        entities: &[u32],
+    ) -> Result<u64, ReaderError> {
         let overflow = || ReaderError::Budget("result buffer size overflow".into());
-        let metadata = [
-            self.repo_uri.as_str(),
-            self.snapshot_id.as_str(),
-            self.data.name.as_str(),
-            self.units.as_deref().unwrap_or(""),
-        ];
-        // Allow for row/map storage, sorting, column offsets, validity,
-        // encoder scratch space and the capacity of growing byte vectors.
-        let per_row = metadata
-            .iter()
-            .try_fold(448u64, |bytes, field| {
-                bytes.checked_add((field.len() as u64).checked_mul(2)?)
+        let variable_count = variables.len() as u64;
+        let value_bytes = (self.row_count as u64)
+            .checked_mul(size_of::<f32>() as u64)
+            .and_then(|bytes| bytes.checked_add(self.row_count.div_ceil(8) as u64))
+            .and_then(|bytes| bytes.checked_mul(variable_count))
+            .ok_or_else(overflow)?;
+        let text_bytes = |t: &str| t.len() as u64;
+        let header_bytes = text_bytes(self.repo_uri)
+            .checked_add(text_bytes(self.snapshot_id))
+            .ok_or_else(overflow)?;
+        let variable_bytes = variables
+            .try_fold(0u64, |bytes, (name, units)| {
+                bytes
+                    .checked_add(text_bytes(name))?
+                    .checked_add(units.map_or(0, text_bytes))
             })
             .ok_or_else(overflow)?;
-        let per_lead = match &self.plan.membership {
-            Some(table) => table
-                .points_per_region
-                .iter()
-                .zip(&self.plan.region_ids)
-                .try_fold(0u64, |bytes, (&count, id)| {
-                    let row_bytes = per_row.checked_add((id.len() as u64).checked_mul(3)?)?;
-                    bytes.checked_add(row_bytes.checked_mul(count as u64)?)
-                }),
-            None => per_row
-                .checked_mul(self.plan.latitude.len() as u64)
-                .and_then(|bytes| bytes.checked_mul(self.plan.longitude.len() as u64)),
+        let entity_metadata = self
+            .region_ids
+            .iter()
+            .map(String::as_str)
+            .chain(self.points.iter().map(|point| point.id.as_str()))
+            .try_fold(0u64, |bytes, id| bytes.checked_add(text_bytes(id)))
+            .ok_or_else(overflow)?;
+        let entity_metadata = entity_metadata
+            .checked_add(
+                (self.region_ids.len() as u64)
+                    .checked_mul(size_of::<String>() as u64)
+                    .ok_or_else(overflow)?,
+            )
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    (self.points.len() as u64).checked_mul(size_of::<PointMeta>() as u64)?,
+                )
+            })
+            .ok_or_else(overflow)?;
+        let variable_headers = (size_of::<String>()
+            + size_of::<Option<String>>()
+            + size_of::<Vec<f32>>()
+            + size_of::<Vec<u8>>()) as u64;
+        let fixed_bytes = variable_headers
+            .checked_mul(variable_count)
+            .and_then(|bytes| bytes.checked_add(variable_bytes))
+            .and_then(|bytes| bytes.checked_add(header_bytes.checked_mul(2)?))
+            .and_then(|bytes| bytes.checked_add(entity_metadata.checked_mul(2)?))
+            .ok_or_else(overflow)?;
+        if self.row_count == 0 {
+            return Ok(fixed_bytes);
         }
-        .ok_or_else(overflow)?;
-        per_lead
-            .checked_mul(self.plan.leads.len() as u64)
+        // Retain the per-row allowance for coordinates, batch encoding and
+        // repeated string columns, and add the exact size of every value column.
+        let row_text_bytes = header_bytes
+            .checked_add(if variable_count == 1 {
+                variable_bytes
+            } else {
+                0
+            })
+            .ok_or_else(overflow)?;
+        let requested_coord_bytes = if self.points.is_empty() { 0 } else { 16 };
+        let base_bytes = row_text_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(128 + requested_coord_bytes))
+            .and_then(|bytes| bytes.checked_mul(self.row_count as u64))
+            .ok_or_else(overflow)?;
+        let entity_bytes = entities
+            .iter()
+            .try_fold(0u64, |bytes, &entity| {
+                let id = if self.points.is_empty() {
+                    &self.region_ids[entity as usize]
+                } else {
+                    &self.points[entity as usize].id
+                };
+                bytes.checked_add(text_bytes(id).checked_mul(3)?)
+            })
+            .and_then(|bytes| bytes.checked_mul(self.lead_count as u64))
+            .ok_or_else(overflow)?;
+        fixed_bytes
+            .checked_add(base_bytes)
+            .and_then(|bytes| bytes.checked_add(entity_bytes))
+            .and_then(|bytes| bytes.checked_add(value_bytes))
             .and_then(|bytes| bytes.checked_add(4096))
             .ok_or_else(overflow)
     }
+}
 
-    fn source_index_of(&self, value: f64, latitude: bool) -> u64 {
-        let source = if latitude {
-            &self.plan.latitude
-        } else {
-            &self.plan.longitude
-        };
-        source
-            .iter()
-            .find(|(_, v)| *v == value)
-            .map(|(i, _)| *i)
-            .unwrap_or(0)
+fn plan_variable_blocks(
+    selection: &BlockSelection<'_>,
+    remaining_bytes: &mut u64,
+) -> Result<BlockPlan, BlockError> {
+    let (blocks, retained_bytes) = plan_blocks_with_budget(selection, *remaining_bytes)?;
+    *remaining_bytes -= retained_bytes;
+    Ok(blocks)
+}
+
+fn check_decode_budget(result_bytes: u64, decode_work_bytes: u64) -> Result<u64, ReaderError> {
+    let projected_buffer_bytes = result_bytes
+        .checked_add(decode_work_bytes)
+        .ok_or_else(|| ReaderError::Budget("buffer size overflow".into()))?;
+    if projected_buffer_bytes > MAX_DECODE_BUFFER_BYTES {
+        return Err(ReaderError::Budget(format!(
+            "decoding and buffering would require {projected_buffer_bytes} bytes (limit {MAX_DECODE_BUFFER_BYTES})"
+        )));
     }
+    Ok(projected_buffer_bytes)
 }
 
 /// Read a whole coordinate array as `i64` (init_time) or `f64`.
@@ -793,26 +1018,21 @@ fn shard_shape_of<S: AsyncReadableStorageTraits + 'static>(
     Ok(None)
 }
 
-/// Convenience wrapper used by the FFI layer: open, plan and read.
-pub async fn read(
+/// Open once, read coordinates once, validate all requested variables, and
+/// decode into dense columnar buffers.
+pub async fn read_multi(
     repo_uri: &str,
     version: &Version,
     execution: &crate::transport::ExecutionContext,
     runtime_execution: &Execution,
-    query: &ReadQuery<'_>,
-) -> Result<(Vec<OutputRow>, ReadStats, String, String, Option<String>), ReaderError> {
+    query: &MultiReadQuery<'_>,
+) -> Result<(ColumnarResult, ReadStats), ReaderError> {
     let repo = OpenRepository::open(repo_uri, version, execution).await?;
     let store = repo.store();
-    let reader = Reader::plan(&repo, store, query).await?;
-    let (rows, mut stats) = reader.read_all(runtime_execution).await?;
+    let reader = MultiReader::plan(&repo, store, query).await?;
+    let (result, mut stats) = reader.read_all(runtime_execution).await?;
     stats.dispatched_requests = execution.last_dispatch_sequence();
-    Ok((
-        rows,
-        stats,
-        reader.repo_uri().to_owned(),
-        reader.snapshot_id().to_owned(),
-        reader.units().map(str::to_owned),
-    ))
+    Ok((result, stats))
 }
 
 #[cfg(test)]
@@ -842,5 +1062,130 @@ mod tests {
             ReaderError::Runtime(RuntimeError::Closing.to_string()).code(),
             9
         );
+    }
+
+    #[test]
+    fn reader_error_maps_membership_budget_to_resource() {
+        let error = ReaderError::from(MembershipError::Budget("full".into()));
+        assert_eq!(error.code(), 9);
+    }
+
+    #[test]
+    fn planning_budget_counts_point_slots_across_variables() {
+        let leads: Vec<_> = (0..16).collect();
+        let points: Vec<_> = (0..128)
+            .flat_map(|row| (0..128).map(move |col| GridPoint::new(row, col)))
+            .collect();
+        let selection = BlockSelection {
+            shape: GridShape::new(1, 16, 128, 128),
+            chunk_shape: GridShape::new(1, 1, 128, 128),
+            init_index: 0,
+            lead_indices: &leads,
+            points: &points,
+            shard_shape: Some(GridShape::new(1, 16, 128, 128)),
+        };
+        let mut budget =
+            MAX_MEMBERSHIP_BYTES - SpatialPlan::bytes(points.len(), points.len(), false).unwrap();
+        let mut plans = Vec::new();
+        for _ in 0..7 {
+            plans.push(plan_variable_blocks(&selection, &mut budget).unwrap());
+        }
+        let point_slots: usize = plans
+            .iter()
+            .flat_map(|plan| &plan.tasks)
+            .map(|task| task.points.len())
+            .sum();
+        assert_eq!(point_slots, 7 * 16 * 128 * 128);
+        // Each variable retains 8 MiB in point slots alone; nine need 72 MiB.
+        for _ in 7..9 {
+            assert_eq!(
+                plan_variable_blocks(&selection, &mut budget),
+                Err(BlockError::Budget)
+            );
+        }
+        let empty = BlockSelection {
+            lead_indices: &[],
+            points: &[],
+            ..selection
+        };
+        assert!(plan_variable_blocks(&empty, &mut 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_bbox_is_rejected_only_when_leads_match() {
+        let values: Vec<_> = (0..1024).map(|i| i as f64 / 8.0 - 64.0).collect();
+        let lat = ValidatedAxis::new(&values, Axis::Latitude).unwrap();
+        let lon = ValidatedAxis::new(&values, Axis::Longitude).unwrap();
+        let bbox = MultiSelection::Bbox(BBox::new(-180.0, -90.0, 180.0, 90.0).unwrap());
+        assert!(matches!(
+            SpatialPlan::select(&bbox, lat, lon, true, MAX_MEMBERSHIP_BYTES),
+            Err(ReaderError::Blocks(BlockError::Budget))
+        ));
+        let empty = SpatialPlan::select(&bbox, lat, lon, false, 0).unwrap();
+        assert!(empty.points.is_empty());
+        assert!(empty.latitude.is_empty());
+
+        let missing_point = MultiSelection::Point {
+            lat: 75.0,
+            lon: 0.0,
+            mode: MatchMode::Exact,
+        };
+        assert!(matches!(
+            SpatialPlan::select(&missing_point, lat, lon, false, 0),
+            Err(ReaderError::Coordinates(CoordinateError::Selection(
+                crate::coordinates::SelectionError::PointNotFound {
+                    axis: Axis::Latitude
+                }
+            )))
+        ));
+    }
+
+    #[test]
+    fn result_budget_counts_each_variable_bitmap_and_station_id() {
+        let points = [PointMeta {
+            id: "a".into(),
+            requested_lat: 0.0,
+            requested_lon: 0.0,
+        }];
+        let layout = ResultLayout {
+            row_count: 9,
+            lead_count: 9,
+            repo_uri: "repo",
+            snapshot_id: "snapshot",
+            region_ids: &[],
+            points: &points,
+        };
+        let narrow = layout.estimate([("", None)].into_iter(), &[0]).unwrap();
+        let wide = layout.estimate([("", None); 9].into_iter(), &[0]).unwrap();
+        let column_headers = size_of::<String>()
+            + size_of::<Option<String>>()
+            + size_of::<Vec<f32>>()
+            + size_of::<Vec<u8>>();
+        assert_eq!(
+            wide - narrow,
+            8 * (column_headers + 9 * size_of::<f32>() + 2) as u64
+        );
+
+        let longer_id = [PointMeta {
+            id: "abc".into(),
+            ..points[0].clone()
+        }];
+        let longer_layout = ResultLayout {
+            points: &longer_id,
+            ..layout
+        };
+        let larger = longer_layout
+            .estimate([("", None); 9].into_iter(), &[0])
+            .unwrap();
+        assert_eq!(larger - wide, 2 * (9 * 3 + 2));
+        let decode_bytes = MAX_DECODE_BUFFER_BYTES - wide;
+        assert_eq!(
+            check_decode_budget(wide, decode_bytes),
+            Ok(MAX_DECODE_BUFFER_BYTES)
+        );
+        assert!(matches!(
+            check_decode_budget(larger, decode_bytes),
+            Err(ReaderError::Budget(_))
+        ));
     }
 }

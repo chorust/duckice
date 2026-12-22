@@ -96,16 +96,29 @@ public:
 	DuckIceRequest &Mutate() { return request; }
 	void RebindPointers();
 
+	struct PointEntry {
+		std::string id;
+		double latitude = 0.0;
+		double longitude = 0.0;
+		bool operator==(const PointEntry &rhs) const {
+			return id == rhs.id && latitude == rhs.latitude && longitude == rhs.longitude;
+		}
+	};
+
 	// Owned byte storage for every variable-length field, in ABI field order.
 	std::string source;
 	std::string catalog_url;
 	std::string snapshot_id;
 	std::string variable;
+	std::vector<std::string> variables;
 	std::vector<std::pair<std::string, std::string>> regions; // id, wkb
+	std::vector<PointEntry> points;
 
 private:
 	DuckIceRequest request;
+	std::vector<DuckIceBytes> variable_records;
 	std::vector<DuckIceRegion> region_records;
+	std::vector<DuckIcePoint> point_records;
 };
 
 struct ScanBindData : public duckdb::TableFunctionData {

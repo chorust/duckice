@@ -1,10 +1,14 @@
-//! C-compatible records and validation helpers for internal ABI v1.
+//! C-compatible records and validation helpers for internal ABI v2.
 
 use std::fmt;
-use std::mem::size_of;
+use std::mem::{align_of, offset_of, size_of};
 use std::slice;
 
-pub(crate) const ABI_VERSION: u32 = 1;
+use duckice_core::request::{
+    MAX_POINTS, MAX_VARIABLES, PER_POINT_MAX_ID_BYTES, PER_SCAN_MAX_POINT_ID_BYTES,
+};
+
+pub(crate) const ABI_VERSION: u32 = 2;
 pub(crate) const STATUS_OK: u32 = 0;
 pub(crate) const STATUS_PENDING: u32 = 1;
 pub(crate) const STATUS_BATCH: u32 = 2;
@@ -16,10 +20,11 @@ pub(crate) const OP_VARIABLES: u32 = 2;
 pub(crate) const OP_POINT: u32 = 3;
 pub(crate) const OP_BBOX: u32 = 4;
 pub(crate) const OP_REGIONS: u32 = 5;
+pub(crate) const OP_POINTS: u32 = 6;
 #[cfg(feature = "test-probes")]
-pub(crate) const OP_TEST_HTTPS: u32 = 6;
+pub(crate) const OP_TEST_HTTPS: u32 = 100;
 #[cfg(feature = "test-probes")]
-pub(crate) const OP_TEST_GEOS: u32 = 7;
+pub(crate) const OP_TEST_GEOS: u32 = 101;
 
 pub(crate) const COLUMN_BIGINT: u32 = 1;
 pub(crate) const COLUMN_TIMESTAMPTZ: u32 = 2;
@@ -30,6 +35,8 @@ pub(crate) const COLUMN_VARCHAR_LIST: u32 = 6;
 
 pub(crate) const FLAG_COLLECTION_ID: u32 = 1;
 pub(crate) const FLAG_EXPLICIT_SNAPSHOT: u32 = 2;
+pub(crate) const FLAG_MATCH_NEAREST: u32 = 4;
+pub(crate) const FLAG_WIDE_VARIABLES: u32 = 8;
 
 pub(crate) const ERROR_SOURCE: u32 = 1;
 pub(crate) const ERROR_CATALOG: u32 = 2;
@@ -55,20 +62,31 @@ pub(crate) struct Bytes {
 }
 
 impl Bytes {
-    /// Copy an ABI byte slice before its caller may release the source memory.
+    /// Borrow an ABI byte range after checking its length and pointer.
     ///
     /// # Safety
-    /// When `len > 0`, `ptr` must refer to `len` readable bytes for this call.
-    pub(crate) unsafe fn copy_to_vec(self) -> Result<Vec<u8>, AbiError> {
+    /// A non-empty range must stay readable while the slice is borrowed.
+    pub(crate) unsafe fn as_slice(&self) -> Result<&[u8], AbiError> {
         let len = usize::try_from(self.len).map_err(|_| AbiError::LengthOverflow)?;
+        if len > isize::MAX as usize {
+            return Err(AbiError::LengthOverflow);
+        }
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(&[]);
         }
         if self.ptr.is_null() {
             return Err(AbiError::NullPointer("non-empty bytes"));
         }
         // SAFETY: The caller upholds the documented readable-memory contract.
-        Ok(unsafe { slice::from_raw_parts(self.ptr, len) }.to_vec())
+        Ok(unsafe { slice::from_raw_parts(self.ptr, len) })
+    }
+
+    /// Copy an ABI byte slice before its caller may release the source memory.
+    ///
+    /// # Safety
+    /// A non-empty range must stay readable during this call.
+    unsafe fn copy_to_vec(&self) -> Result<Vec<u8>, AbiError> {
+        Ok(unsafe { self.as_slice()? }.to_vec())
     }
 }
 
@@ -77,6 +95,14 @@ impl Bytes {
 pub(crate) struct Region {
     pub(crate) id: Bytes,
     pub(crate) wkb: Bytes,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Point {
+    pub(crate) id: Bytes,
+    pub(crate) latitude: f64,
+    pub(crate) longitude: f64,
 }
 
 #[repr(C)]
@@ -90,12 +116,16 @@ pub(crate) struct Request {
     pub(crate) catalog_url: Bytes,
     pub(crate) snapshot_id: Bytes,
     pub(crate) variable: Bytes,
+    pub(crate) variables: *const Bytes,
+    pub(crate) variable_count: u64,
     pub(crate) init_us: i64,
     pub(crate) min_sec: i64,
     pub(crate) max_sec: i64,
     pub(crate) xy: [f64; 4],
     pub(crate) regions: *const Region,
     pub(crate) region_count: u64,
+    pub(crate) points: *const Point,
+    pub(crate) point_count: u64,
 }
 
 impl Request {
@@ -112,13 +142,15 @@ impl Request {
                 actual: self.size,
             });
         }
-        if self.flags & !(FLAG_COLLECTION_ID | FLAG_EXPLICIT_SNAPSHOT) != 0 {
+        let known_flags =
+            FLAG_COLLECTION_ID | FLAG_EXPLICIT_SNAPSHOT | FLAG_MATCH_NEAREST | FLAG_WIDE_VARIABLES;
+        if self.flags & !known_flags != 0 {
             return Err(AbiError::UnknownFlags(self.flags));
         }
         let op_valid = matches!(
             self.op,
-            OP_CATALOG | OP_VARIABLES | OP_POINT | OP_BBOX | OP_REGIONS
-        ) || cfg!(feature = "test-probes") && matches!(self.op, 6 | 7)
+            OP_CATALOG | OP_VARIABLES | OP_POINT | OP_BBOX | OP_REGIONS | OP_POINTS
+        ) || cfg!(feature = "test-probes") && matches!(self.op, 100 | 101)
             // Synthetic op used by the FFI unit tests' own producers.
             || cfg!(test) && self.op == 77;
         if !op_valid {
@@ -129,19 +161,51 @@ impl Request {
         }
         // GEOS probe (test builds) carries its single polygon in the region table.
         let regions_expected =
-            self.op == OP_REGIONS || cfg!(feature = "test-probes") && self.op == 7;
+            self.op == OP_REGIONS || cfg!(feature = "test-probes") && self.op == 101;
         if !regions_expected && self.region_count != 0 {
             return Err(AbiError::UnexpectedRegions);
         }
         if self.op == OP_REGIONS && self.region_count == 0 {
             return Err(AbiError::NullPointer("regions"));
         }
-        if self.op != OP_POINT
-            && self.op != OP_BBOX
-            && self.op != OP_REGIONS
-            && self.flags & FLAG_EXPLICIT_SNAPSHOT != 0
-        {
+        if self.point_count > 0 && self.points.is_null() {
+            return Err(AbiError::NullPointer("points"));
+        }
+        if self.op != OP_POINTS && self.point_count != 0 {
+            return Err(AbiError::UnexpectedPoints);
+        }
+        if self.op == OP_POINTS && self.point_count == 0 {
+            return Err(AbiError::NullPointer("points"));
+        }
+        if self.variable_count > 0 && self.variables.is_null() {
+            return Err(AbiError::NullPointer("variables"));
+        }
+        let is_read_op = matches!(self.op, OP_POINT | OP_BBOX | OP_REGIONS | OP_POINTS);
+        if !is_read_op && self.flags & FLAG_EXPLICIT_SNAPSHOT != 0 {
             return Err(AbiError::UnexpectedSnapshotFlag);
+        }
+        if !is_read_op && self.flags & FLAG_WIDE_VARIABLES != 0 {
+            return Err(AbiError::InvalidVariables);
+        }
+        if self.flags & FLAG_MATCH_NEAREST != 0 && !matches!(self.op, OP_POINT | OP_POINTS) {
+            return Err(AbiError::UnexpectedMatchFlag);
+        }
+        if self.flags & FLAG_WIDE_VARIABLES != 0 {
+            if self.variable.len != 0 || self.variable_count == 0 {
+                return Err(AbiError::InvalidVariables);
+            }
+        } else if self.variable_count != 0 {
+            return Err(AbiError::InvalidVariables);
+        }
+        if self.variable_count > MAX_VARIABLES as u64 {
+            return Err(AbiError::InputLimit(
+                "variables list exceeds the maximum of 64 entries",
+            ));
+        }
+        if self.point_count > MAX_POINTS as u64 {
+            return Err(AbiError::InputLimit(
+                "points list exceeds the maximum of 4096 entries",
+            ));
         }
         Ok(())
     }
@@ -149,13 +213,43 @@ impl Request {
     /// Copy all request byte fields before returning control to the C++ caller.
     ///
     /// # Safety
-    /// Every non-empty byte field and the region table must be valid for reading.
+    /// Every non-empty byte field, variable list, region table, and point table
+    /// must be valid for reading.
     pub(crate) unsafe fn copy_inputs(&self) -> Result<CopiedRequest, AbiError> {
         self.validate_header()?;
+        let point_count = self.point_count as usize;
+        let points = if point_count == 0 {
+            &[]
+        } else {
+            // SAFETY: The header bounded the count and the caller supplies the array.
+            unsafe { slice::from_raw_parts(self.points, point_count) }
+        };
+        // Check the borrowed lengths before allocating any owned input buffers.
+        let mut total_id_bytes = 0u64;
+        for point in points {
+            if point.id.len > PER_POINT_MAX_ID_BYTES {
+                return Err(AbiError::InputLimit(
+                    "point id exceeds per-point 1024 byte limit",
+                ));
+            }
+            total_id_bytes = total_id_bytes
+                .checked_add(point.id.len)
+                .filter(|&total| total <= PER_SCAN_MAX_POINT_ID_BYTES)
+                .ok_or(AbiError::InputLimit(
+                    "total point id bytes exceed per-scan 4 MiB limit",
+                ))?;
+        }
         let source = unsafe { self.source.copy_to_vec()? };
         let catalog_url = unsafe { self.catalog_url.copy_to_vec()? };
         let snapshot_id = unsafe { self.snapshot_id.copy_to_vec()? };
         let variable = unsafe { self.variable.copy_to_vec()? };
+        let variable_count = self.variable_count as usize;
+        let mut variables = Vec::with_capacity(variable_count);
+        if variable_count > 0 {
+            for item in unsafe { slice::from_raw_parts(self.variables, variable_count) } {
+                variables.push(unsafe { item.copy_to_vec()? });
+            }
+        }
         let region_count =
             usize::try_from(self.region_count).map_err(|_| AbiError::LengthOverflow)?;
         let mut regions = Vec::with_capacity(region_count);
@@ -168,6 +262,14 @@ impl Request {
                 });
             }
         }
+        let mut copied_points = Vec::with_capacity(point_count);
+        for point in points {
+            copied_points.push(CopiedPoint {
+                id: unsafe { point.id.copy_to_vec()? },
+                latitude: point.latitude,
+                longitude: point.longitude,
+            });
+        }
         Ok(CopiedRequest {
             op: self.op,
             flags: self.flags,
@@ -175,11 +277,13 @@ impl Request {
             catalog_url,
             snapshot_id,
             variable,
+            variables,
             init_us: self.init_us,
             min_sec: self.min_sec,
             max_sec: self.max_sec,
             xy: self.xy,
             regions,
+            points: copied_points,
         })
     }
 }
@@ -191,6 +295,13 @@ pub(crate) struct CopiedRegion {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CopiedPoint {
+    pub(crate) id: Vec<u8>,
+    pub(crate) latitude: f64,
+    pub(crate) longitude: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CopiedRequest {
     pub(crate) op: u32,
     pub(crate) flags: u32,
@@ -198,11 +309,13 @@ pub(crate) struct CopiedRequest {
     pub(crate) catalog_url: Vec<u8>,
     pub(crate) snapshot_id: Vec<u8>,
     pub(crate) variable: Vec<u8>,
+    pub(crate) variables: Vec<Vec<u8>>,
     pub(crate) init_us: i64,
     pub(crate) min_sec: i64,
     pub(crate) max_sec: i64,
     pub(crate) xy: [f64; 4],
     pub(crate) regions: Vec<CopiedRegion>,
+    pub(crate) points: Vec<CopiedPoint>,
 }
 
 #[repr(C)]
@@ -377,7 +490,11 @@ pub(crate) enum AbiError {
     UnknownFlags(u32),
     UnknownOperation(u32),
     UnexpectedRegions,
+    UnexpectedPoints,
     UnexpectedSnapshotFlag,
+    UnexpectedMatchFlag,
+    InvalidVariables,
+    InputLimit(&'static str),
     NonZeroReserved,
     DataLengthMismatch {
         expected: u64,
@@ -407,11 +524,26 @@ impl std::error::Error for AbiError {}
 #[allow(dead_code)]
 const _: () = {
     assert!(size_of::<Bytes>() == 16);
+    assert!(align_of::<Bytes>() == 8);
     assert!(size_of::<Region>() == 32);
-    assert!(size_of::<Request>() == 152);
+    assert!(align_of::<Region>() == 8);
+    assert!(size_of::<Point>() == 32);
+    assert!(align_of::<Point>() == 8);
+    assert!(offset_of!(Point, id) == 0);
+    assert!(offset_of!(Point, latitude) == 16);
+    assert!(offset_of!(Point, longitude) == 24);
+    assert!(size_of::<Request>() == 184);
+    assert!(align_of::<Request>() == 8);
+    assert!(offset_of!(Request, variables) == 80);
+    assert!(offset_of!(Request, init_us) == 96);
+    assert!(offset_of!(Request, regions) == 152);
+    assert!(offset_of!(Request, points) == 168);
     assert!(size_of::<Column>() == 56);
+    assert!(align_of::<Column>() == 8);
     assert!(size_of::<Batch>() == 24);
+    assert!(align_of::<Batch>() == 8);
     assert!(size_of::<Error>() == 24);
+    assert!(align_of::<Error>() == 8);
 };
 
 #[cfg(test)]
@@ -436,19 +568,23 @@ mod tests {
             catalog_url: empty_bytes(),
             snapshot_id: empty_bytes(),
             variable: empty_bytes(),
+            variables: ptr::null(),
+            variable_count: 0,
             init_us: 0,
             min_sec: 0,
             max_sec: 3600,
             xy: [0.0; 4],
             regions: ptr::null(),
             region_count: 0,
+            points: ptr::null(),
+            point_count: 0,
         }
     }
 
     #[test]
     fn request_header_rejects_version_and_size_before_copying() {
         let mut request = valid_request();
-        request.abi = 2;
+        request.abi = 1;
         assert!(matches!(
             request.validate_header(),
             Err(AbiError::VersionMismatch { .. })
@@ -459,6 +595,55 @@ mod tests {
             request.validate_header(),
             Err(AbiError::SizeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn request_header_validates_wide_variables_points_and_match_flags() {
+        let mut request = valid_request();
+        request.flags = FLAG_WIDE_VARIABLES;
+        assert_eq!(request.validate_header(), Err(AbiError::InvalidVariables));
+
+        let var = b"temperature_2m";
+        let vars = [Bytes {
+            ptr: var.as_ptr(),
+            len: var.len() as u64,
+        }];
+        request.variables = vars.as_ptr();
+        request.variable_count = 1;
+        request.validate_header().unwrap();
+
+        request.variable = vars[0];
+        assert_eq!(request.validate_header(), Err(AbiError::InvalidVariables));
+
+        request.variable = empty_bytes();
+        request.op = OP_BBOX;
+        request.flags = FLAG_WIDE_VARIABLES | FLAG_MATCH_NEAREST;
+        assert_eq!(
+            request.validate_header(),
+            Err(AbiError::UnexpectedMatchFlag)
+        );
+
+        request.op = OP_POINTS;
+        assert_eq!(
+            request.validate_header(),
+            Err(AbiError::NullPointer("points"))
+        );
+        let id = b"st-1";
+        let pts = [Point {
+            id: Bytes {
+                ptr: id.as_ptr(),
+                len: id.len() as u64,
+            },
+            latitude: 34.25,
+            longitude: 108.95,
+        }];
+        request.points = pts.as_ptr();
+        request.point_count = 1;
+        let copied = unsafe { request.copy_inputs() }.unwrap();
+        assert_eq!(copied.variables, vec![b"temperature_2m".to_vec()]);
+        assert_eq!(copied.points[0].id, b"st-1");
+        assert_eq!(copied.points[0].latitude, 34.25);
+        assert_eq!(copied.points[0].longitude, 108.95);
     }
 
     #[test]

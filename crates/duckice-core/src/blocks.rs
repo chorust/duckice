@@ -28,8 +28,6 @@
 //! chunks and up to `36` latitude/longitude chunks per physical shard, which is
 //! what lets one shard decode serve a whole region and time window.
 
-use std::collections::BTreeMap;
-
 /// Number of axes of the supported grid, and the length of [`ChunkIndices`].
 pub const AXIS_COUNT: usize = 4;
 
@@ -113,9 +111,7 @@ impl std::fmt::Display for GridShape {
 ///
 /// These are indices into the two spatial coordinate axes, not coordinates. Two
 /// points are identical when both indices match; the plan deduplicates them and
-/// keeps one [`PointSlot`] per identical pair. Per-point region attribution
-/// (`u32` sets) attaches to [`PointSlot`] once spatial selection lands, so the
-/// task key and the point list stay independent of the region list.
+/// keeps one [`PointSlot`] per identical pair within each task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GridPoint {
     pub lat: u64,
@@ -337,24 +333,26 @@ pub fn chunks_per_shard(
 /// by `chunk_index / chunks_per_shard` without dropping the logical keys.
 pub fn plan_blocks(selection: &BlockSelection<'_>) -> Result<BlockPlan, BlockError> {
     plan_blocks_with_budget(selection, crate::membership::MAX_MEMBERSHIP_BYTES)
+        .map(|(plan, _)| plan)
 }
 
-pub(crate) fn block_input_bytes(
-    points: usize,
-    leads: usize,
-    max_bytes: u64,
-) -> Result<u64, BlockError> {
-    (points as u64)
-        .checked_add(leads as u64)
-        .and_then(|count| count.checked_mul(192))
-        .filter(|bytes| *bytes <= max_bytes)
+pub(crate) fn table_bytes<T>(len: usize) -> Result<u64, BlockError> {
+    (len as u64)
+        .checked_mul(size_of::<T>() as u64)
         .ok_or(BlockError::Budget)
 }
 
+/// Space required for the sorted points and at least one copy in task slots.
+pub(crate) fn minimum_block_point_bytes(points: usize) -> Result<u64, BlockError> {
+    table_bytes::<[PointSlot; 2]>(points)
+}
+
+/// Bound the planner's peak allocation and report the bytes retained by its
+/// result, so callers can keep earlier variables' plans in the same budget.
 pub(crate) fn plan_blocks_with_budget(
     selection: &BlockSelection<'_>,
     max_bytes: u64,
-) -> Result<BlockPlan, BlockError> {
+) -> Result<(BlockPlan, u64), BlockError> {
     let shape = selection.shape;
     let chunk = selection.chunk_shape;
     if let Some(axis) = zero_axis(chunk.to_array()) {
@@ -367,16 +365,22 @@ pub(crate) fn plan_blocks_with_budget(
         });
     }
 
-    // Account for the input point/lead vectors, sorted copies and grouping
-    // maps. The per-item allowances include capacity slack and map nodes.
-    let input_bytes = block_input_bytes(
-        selection.points.len(),
-        selection.lead_indices.len(),
-        max_bytes,
-    )?;
+    let lead_chunk = |index: u64| index / chunk.lead_time;
+    let point_origin = |slot: PointSlot| {
+        (
+            slot.source.lat - slot.local_lat,
+            slot.source.lon - slot.local_lon,
+        )
+    };
+    let sorted_bytes = table_bytes::<u64>(selection.lead_indices.len())?
+        .checked_add(table_bytes::<PointSlot>(selection.points.len())?)
+        .ok_or(BlockError::Budget)?;
+    let task_budget = max_bytes
+        .checked_sub(sorted_bytes)
+        .ok_or(BlockError::Budget)?;
+
     let mut leads = selection.lead_indices.to_vec();
     leads.sort_unstable();
-    leads.dedup();
     if let Some(index) = leads
         .iter()
         .copied()
@@ -387,101 +391,123 @@ pub(crate) fn plan_blocks_with_budget(
             len: shape.lead_time,
         });
     }
+    leads.dedup();
 
-    let mut points = selection.points.to_vec();
-    points.sort_unstable();
-    points.dedup();
-    if let Some(point) = points
+    if let Some(point) = selection
+        .points
         .iter()
         .copied()
-        .find(|point| point.lat >= shape.latitude || point.lon >= shape.longitude)
+        .filter(|point| point.lat >= shape.latitude || point.lon >= shape.longitude)
+        .min()
     {
         return Err(BlockError::PointOutOfRange { point, shape });
     }
+    let mut points: Vec<_> = selection
+        .points
+        .iter()
+        .map(|&point| PointSlot {
+            source: point,
+            local_lat: point.lat % chunk.latitude,
+            local_lon: point.lon % chunk.longitude,
+        })
+        .collect();
+    points.sort_unstable_by_key(|&slot| (point_origin(slot), slot.source));
+    points.dedup();
 
-    let init_chunk = selection.init_index / chunk.init_time;
-    let mut lead_chunks: BTreeMap<u64, Vec<LeadSlot>> = BTreeMap::new();
-    for index in leads {
-        lead_chunks
-            .entry(index / chunk.lead_time)
-            .or_default()
-            .push(LeadSlot {
-                source_index: index,
-                local_index: index % chunk.lead_time,
-            });
-    }
-    let mut point_chunks: BTreeMap<(u64, u64), Vec<PointSlot>> = BTreeMap::new();
-    for point in points {
-        point_chunks
-            .entry((point.lat / chunk.latitude, point.lon / chunk.longitude))
-            .or_default()
-            .push(PointSlot {
-                source: point,
-                local_lat: point.lat % chunk.latitude,
-                local_lon: point.lon % chunk.longitude,
-            });
-    }
-
-    // Ascending lead chunks around ascending (lat, lon) chunks is already the
-    // lexicographic key order required by the plan.
-    let task_count = lead_chunks
-        .len()
-        .checked_mul(point_chunks.len())
+    let per_shard = selection
+        .shard_shape
+        .map(|shard| chunks_per_shard(chunk, shard).map(GridShape::to_array))
+        .transpose()?;
+    let lead_groups = || leads.chunk_by(|&a, &b| lead_chunk(a) == lead_chunk(b));
+    let point_groups = || points.chunk_by(|&a, &b| point_origin(a) == point_origin(b));
+    let lead_group_count = lead_groups().count();
+    let point_group_count = point_groups().count();
+    let task_count = lead_group_count
+        .checked_mul(point_group_count)
         .ok_or(BlockError::Budget)?;
-    let plan_bytes = (task_count as u64)
-        .checked_mul(192)
-        .and_then(|bytes| bytes.checked_add(input_bytes))
-        .and_then(|bytes| {
-            let lead_bytes = (selection.lead_indices.len() as u64)
-                .checked_mul(point_chunks.len() as u64)?
-                .checked_mul(size_of::<LeadSlot>() as u64)?;
-            let point_bytes = (selection.points.len() as u64)
-                .checked_mul(lead_chunks.len() as u64)?
-                .checked_mul(size_of::<PointSlot>() as u64)?;
-            bytes.checked_add(lead_bytes)?.checked_add(point_bytes)
-        });
-    if plan_bytes.is_none_or(|bytes| bytes > max_bytes) {
-        return Err(BlockError::Budget);
-    }
+    let lead_slots = leads
+        .len()
+        .checked_mul(point_group_count)
+        .ok_or(BlockError::Budget)?;
+    let point_slots = points
+        .len()
+        .checked_mul(lead_group_count)
+        .ok_or(BlockError::Budget)?;
+    let point_bytes = table_bytes::<PointSlot>(point_slots)?;
+    let task_bytes = table_bytes::<ChunkTask>(task_count)?
+        .checked_add(table_bytes::<LeadSlot>(lead_slots)?)
+        .and_then(|bytes| bytes.checked_add(point_bytes))
+        .filter(|&bytes| bytes <= task_budget)
+        .ok_or(BlockError::Budget)?;
+
     let mut tasks = Vec::with_capacity(task_count);
-    for (&lead_chunk, lead_slots) in &lead_chunks {
-        for (&(lat_chunk, lon_chunk), point_slots) in &point_chunks {
-            let indices = [init_chunk, lead_chunk, lat_chunk, lon_chunk];
+    let init_chunk = selection.init_index / chunk.init_time;
+    for selected_leads in lead_groups() {
+        for selected_points in point_groups() {
+            let (lat_start, lon_start) = point_origin(selected_points[0]);
+            let indices = [
+                init_chunk,
+                lead_chunk(selected_leads[0]),
+                lat_start / chunk.latitude,
+                lon_start / chunk.longitude,
+            ];
             tasks.push(ChunkTask {
                 key: ChunkKey::new(indices),
                 shape: edge_shape(shape, chunk, indices),
-                leads: lead_slots.clone(),
-                points: point_slots.clone(),
+                leads: selected_leads
+                    .iter()
+                    .map(|&index| LeadSlot {
+                        source_index: index,
+                        local_index: index % chunk.lead_time,
+                    })
+                    .collect(),
+                points: selected_points.to_vec(),
             });
         }
     }
+    drop(leads);
+    drop(points);
 
-    let shards = match selection.shard_shape {
-        Some(shard_shape) => group_shards(&tasks, chunk, shard_shape)?,
-        None => Vec::new(),
+    let (shards, shard_bytes) = match per_shard {
+        Some(per_shard) => group_shards(&tasks, per_shard, max_bytes - task_bytes)?,
+        None => (Vec::new(), 0),
     };
-    Ok(BlockPlan { tasks, shards })
+    Ok((BlockPlan { tasks, shards }, task_bytes + shard_bytes))
 }
 
 fn group_shards(
     tasks: &[ChunkTask],
-    chunk_shape: GridShape,
-    shard_shape: GridShape,
-) -> Result<Vec<ShardGroup>, BlockError> {
-    let per_shard = chunks_per_shard(chunk_shape, shard_shape)?.to_array();
-    let mut groups: BTreeMap<ChunkIndices, Vec<usize>> = BTreeMap::new();
-    for (position, task) in tasks.iter().enumerate() {
-        let indices = task.key.indices;
-        let shard = std::array::from_fn(|axis| indices[axis] / per_shard[axis]);
-        groups.entry(shard).or_default().push(position);
-    }
-    Ok(groups
-        .into_iter()
-        .map(|(indices, task_indices)| ShardGroup {
-            indices,
-            task_indices,
+    per_shard: ChunkIndices,
+    max_bytes: u64,
+) -> Result<(Vec<ShardGroup>, u64), BlockError> {
+    let index_bytes = table_bytes::<(ChunkIndices, usize)>(tasks.len())?;
+    let shard_budget = max_bytes
+        .checked_sub(index_bytes)
+        .ok_or(BlockError::Budget)?;
+    let mut by_shard: Vec<_> = tasks
+        .iter()
+        .enumerate()
+        .map(|(position, task)| {
+            let shard: ChunkIndices =
+                std::array::from_fn(|axis| task.key.indices[axis] / per_shard[axis]);
+            (shard, position)
         })
-        .collect())
+        .collect();
+    by_shard.sort_unstable();
+    let groups = || by_shard.chunk_by(|a, b| a.0 == b.0);
+    let group_count = groups().count();
+    let shard_bytes = table_bytes::<ShardGroup>(group_count)?
+        .checked_add(table_bytes::<usize>(tasks.len())?)
+        .filter(|&bytes| bytes <= shard_budget)
+        .ok_or(BlockError::Budget)?;
+    let mut shards = Vec::with_capacity(group_count);
+    for group in groups() {
+        shards.push(ShardGroup {
+            indices: group[0].0,
+            task_indices: group.iter().map(|&(_, position)| position).collect(),
+        });
+    }
+    Ok((shards, shard_bytes))
 }
 
 fn edge_shape(shape: GridShape, chunk: GridShape, indices: ChunkIndices) -> GridShape {
@@ -821,6 +847,46 @@ mod tests {
         let ascending = locals.clone();
         locals.sort_unstable();
         assert_eq!(locals, ascending);
+    }
+
+    #[test]
+    fn retained_plan_size_includes_nested_task_and_shard_vectors() {
+        let leads = [0, 2, 3];
+        let points = [GridPoint::new(0, 0), GridPoint::new(2, 1)];
+        let selection = BlockSelection {
+            shape: GridShape::new(1, 4, 4, 4),
+            chunk_shape: GridShape::new(1, 2, 2, 2),
+            init_index: 0,
+            lead_indices: &leads,
+            points: &points,
+            shard_shape: Some(GridShape::new(1, 2, 4, 4)),
+        };
+        let (plan, retained) = plan_blocks_with_budget(&selection, u64::MAX).unwrap();
+        let actual = plan.tasks.capacity() * size_of::<ChunkTask>()
+            + plan
+                .tasks
+                .iter()
+                .map(|task| {
+                    task.leads.capacity() * size_of::<LeadSlot>()
+                        + task.points.capacity() * size_of::<PointSlot>()
+                })
+                .sum::<usize>()
+            + plan.shards.capacity() * size_of::<ShardGroup>()
+            + plan
+                .shards
+                .iter()
+                .map(|group| group.task_indices.capacity() * size_of::<usize>())
+                .sum::<usize>();
+        assert_eq!(retained, actual as u64);
+        let shard_scratch = table_bytes::<(ChunkIndices, usize)>(plan.len()).unwrap();
+        assert_eq!(
+            plan_blocks_with_budget(&selection, retained + shard_scratch - 1),
+            Err(BlockError::Budget)
+        );
+        assert_eq!(
+            plan_blocks_with_budget(&selection, retained + shard_scratch),
+            Ok((plan, retained))
+        );
     }
 
     #[test]

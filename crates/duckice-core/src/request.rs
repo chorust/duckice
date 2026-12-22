@@ -38,6 +38,51 @@ pub const PER_SCAN_MAX_BUDGET_BYTES: u64 = 64 * MIB;
 pub const MIN_REGIONS: usize = 1;
 /// Maximum number of regions in a `read_icechunk_regions` scan.
 pub const MAX_REGIONS: usize = 4096;
+/// Maximum number of variables in a wide-table scan.
+pub const MAX_VARIABLES: usize = 64;
+/// Minimum number of stations in a `points` scan.
+pub const MIN_POINTS: usize = 1;
+/// Maximum number of stations in a `points` scan.
+pub const MAX_POINTS: usize = 4096;
+/// Maximum UTF-8 byte length of a single station ID.
+pub const PER_POINT_MAX_ID_BYTES: u64 = 1024;
+/// Maximum combined UTF-8 byte length of all station IDs in one scan (4 MiB).
+pub const PER_SCAN_MAX_POINT_ID_BYTES: u64 = 4 * MIB;
+
+/// Output column layout class for wide-table reserved column collision checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    PointOrBbox,
+    Points,
+    Regions,
+}
+
+const BASE_WIDE_RESERVED_COLUMNS: &[&str] = &[
+    "repo_uri",
+    "snapshot_id",
+    "init_time",
+    "lead_time_sec",
+    "valid_time",
+    "latitude",
+    "longitude",
+];
+const POINTS_WIDE_RESERVED_COLUMNS: &[&str] =
+    &["point_id", "requested_latitude", "requested_longitude"];
+const REGIONS_WIDE_RESERVED_COLUMNS: &[&str] = &["region_id"];
+
+/// Return true if `name` collides (ASCII case-insensitively) with any metadata
+/// column emitted in wide-table mode for `output_kind`.
+pub fn is_reserved_wide_column(name: &str, output_kind: OutputKind) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if BASE_WIDE_RESERVED_COLUMNS.contains(&lower.as_str()) {
+        return true;
+    }
+    match output_kind {
+        OutputKind::PointOrBbox => false,
+        OutputKind::Points => POINTS_WIDE_RESERVED_COLUMNS.contains(&lower.as_str()),
+        OutputKind::Regions => REGIONS_WIDE_RESERVED_COLUMNS.contains(&lower.as_str()),
+    }
+}
 
 /// Required `region_crs` value in v1.
 pub const REGION_CRS_GRID_LONLAT: &str = "grid_lonlat";
@@ -359,7 +404,12 @@ impl Variable {
     /// Validate a root-group variable name, rejecting empty/blank strings,
     /// path separators (`/` and `\`), `.`, `..`, and embedded NUL bytes.
     pub fn parse(name: &str) -> Result<Self, RequestError> {
-        if name.is_empty() || name.trim().is_empty() {
+        Self::validate_name(name)?;
+        Ok(Self(name.to_owned()))
+    }
+
+    fn validate_name(name: &str) -> Result<(), RequestError> {
+        if name.trim().is_empty() {
             return Err(RequestError::selection("variable name must not be empty"));
         }
         if name.contains('/')
@@ -372,7 +422,7 @@ impl Variable {
                 "variable must be a single root-group name without path traversal",
             ));
         }
-        Ok(Self(name.to_owned()))
+        Ok(())
     }
 
     pub fn as_str(&self) -> &str {
@@ -390,6 +440,126 @@ impl fmt::Display for Variable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Validated non-empty list of variables (`1..=64`) for wide-table scans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariableList(Vec<Variable>);
+
+impl VariableList {
+    /// Validate a wide-table column name without allocating an owned variable.
+    pub fn validate_name(name: &str) -> Result<(), RequestError> {
+        Variable::validate_name(name)?;
+        if name.chars().any(char::is_control) {
+            return Err(RequestError::selection(
+                "variable name must not contain control characters",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a wide-table variable list: `1..=64` valid root-group names,
+    /// unique ASCII case-insensitively, and disjoint from metadata column names.
+    pub fn parse_wide<'a>(
+        names: impl IntoIterator<Item = &'a str>,
+        output_kind: OutputKind,
+    ) -> Result<Self, RequestError> {
+        let mut parsed = Vec::new();
+        let mut seen = HashSet::new();
+        for name in names {
+            if parsed.len() >= MAX_VARIABLES {
+                return Err(RequestError::resource(
+                    "variables list exceeds the maximum of 64 variables",
+                ));
+            }
+            Self::validate_name(name)?;
+            if is_reserved_wide_column(name, output_kind) {
+                return Err(RequestError::selection(format!(
+                    "variable name '{name}' collides with a wide-table metadata column",
+                )));
+            }
+            let key = name.to_ascii_lowercase();
+            if !seen.insert(key) {
+                return Err(RequestError::selection(
+                    "variables list contains duplicate names (case-insensitive)",
+                ));
+            }
+            parsed.push(Variable(name.to_owned()));
+        }
+        if parsed.is_empty() {
+            return Err(RequestError::selection(
+                "variables list must contain at least one variable",
+            ));
+        }
+        Ok(Self(parsed))
+    }
+
+    pub fn as_slice(&self) -> &[Variable] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn into_strings(self) -> Vec<String> {
+        self.0.into_iter().map(|v| v.0).collect()
+    }
+}
+
+/// Validate that a station ID contains a non-whitespace character.
+pub fn validate_point_id(id: &str) -> Result<(), RequestError> {
+    if id.trim().is_empty() {
+        return Err(RequestError::selection("point id must be non-blank"));
+    }
+    Ok(())
+}
+
+/// Validate batch `points` count (`1..=4096`), non-blank unique IDs, ID byte
+/// budgets (`<= 1024 B` each, `<= 4 MiB` total), and coordinate domains before
+/// any network access or allocation of owned station buffers.
+pub fn preflight_points(points: &[(&str, f64, f64)]) -> Result<(), RequestError> {
+    if points.is_empty() {
+        return Err(RequestError::selection(
+            "points list must contain between 1 and 4096 entries",
+        ));
+    }
+    if points.len() > MAX_POINTS {
+        return Err(RequestError::resource(
+            "points list exceeds the maximum of 4096 entries",
+        ));
+    }
+    let mut total_id_bytes: u64 = 0;
+    for &(id, lat, lon) in points {
+        validate_point_id(id)?;
+        let id_bytes = id.len() as u64;
+        if id_bytes > PER_POINT_MAX_ID_BYTES {
+            return Err(RequestError::resource(
+                "point id exceeds per-point 1024 byte limit",
+            ));
+        }
+        total_id_bytes = total_id_bytes
+            .checked_add(id_bytes)
+            .ok_or_else(|| RequestError::resource("point id byte total overflow"))?;
+        if total_id_bytes > PER_SCAN_MAX_POINT_ID_BYTES {
+            return Err(RequestError::resource(
+                "total point id bytes exceed per-scan 4 MiB limit",
+            ));
+        }
+        validate_lat(lat, "point latitude")?;
+        validate_lon_half_open(lon, "point longitude")?;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(points.len());
+    for &(id, _, _) in points {
+        if !seen.insert(id) {
+            return Err(RequestError::selection("point ids must be unique"));
+        }
+    }
+    Ok(())
 }
 
 /// Exact UTC initialization instant represented as epoch microseconds.
@@ -1429,7 +1599,14 @@ mod tests {
             assert_eq!(err.ffi_code(), 5);
         }
 
-        for good in ["temperature_2m", "u10", "precip.1h", "var-name"] {
+        for good in [
+            "temperature_2m",
+            "u10",
+            "precip.1h",
+            "var-name",
+            "a\nb",
+            "a\u{0085}b",
+        ] {
             assert_eq!(Variable::parse(good).unwrap().as_str(), good);
         }
         for bad in [
@@ -2046,5 +2223,116 @@ mod tests {
             },
         );
         assert_eq!(bad_req.unwrap_err().code(), ErrorCode::RegionInput);
+    }
+
+    #[test]
+    fn wide_variable_list_enforces_limits_uniqueness_and_reserved_columns() {
+        let ok = VariableList::parse_wide(
+            ["temperature_2m", "wind_u_10m", "region_id"],
+            OutputKind::PointOrBbox,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 3);
+
+        assert_eq!(
+            VariableList::parse_wide([], OutputKind::PointOrBbox)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        let too_many: Vec<String> = (0..65).map(|i| format!("v{i}")).collect();
+        assert_eq!(
+            VariableList::parse_wide(too_many.iter().map(String::as_str), OutputKind::PointOrBbox)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Resource
+        );
+        assert_eq!(
+            VariableList::parse_wide(["t2m", "T2M"], OutputKind::PointOrBbox)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        assert_eq!(
+            VariableList::parse_wide(["Latitude"], OutputKind::PointOrBbox)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        assert_eq!(
+            VariableList::parse_wide(["POINT_ID"], OutputKind::Points)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        assert!(VariableList::parse_wide(["point_id"], OutputKind::Regions).is_ok());
+        assert_eq!(
+            VariableList::parse_wide(["region_id"], OutputKind::Regions)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        for name in ["bad\nname", "bad\u{0085}name", "\u{00a0}\u{2003}"] {
+            assert_eq!(
+                VariableList::parse_wide([name], OutputKind::PointOrBbox)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Selection
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_points_validates_count_ids_budgets_and_domain() {
+        preflight_points(&[("s1", 34.2, 108.9), ("S1", -90.0, -180.0)]).unwrap();
+        assert_eq!(
+            preflight_points(&[]).unwrap_err().code(),
+            ErrorCode::Selection
+        );
+        let too_many: Vec<String> = (0..4097).map(|i| format!("s{i}")).collect();
+        let refs: Vec<(&str, f64, f64)> = too_many.iter().map(|s| (s.as_str(), 0.0, 0.0)).collect();
+        assert_eq!(
+            preflight_points(&refs).unwrap_err().code(),
+            ErrorCode::Resource
+        );
+        let long_id = "x".repeat(1025);
+        assert_eq!(
+            preflight_points(&[(long_id.as_str(), 0.0, 0.0)])
+                .unwrap_err()
+                .code(),
+            ErrorCode::Resource
+        );
+        assert_eq!(
+            preflight_points(&[("dup", 0.0, 0.0), ("dup", 1.0, 1.0)])
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        assert_eq!(
+            preflight_points(&[(" \u{00a0}\u{2003}", 0.0, 0.0)])
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        assert_eq!(
+            preflight_points(&[("edge", 0.0, 180.0)])
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        assert_eq!(
+            preflight_points(&[("nan", f64::NAN, 0.0)])
+                .unwrap_err()
+                .code(),
+            ErrorCode::Selection
+        );
+        let big_id = "a".repeat(1024);
+        let many_big: Vec<String> = (0..4096)
+            .map(|i| format!("{i:04}{}", &big_id[..1020]))
+            .collect();
+        let big_refs: Vec<(&str, f64, f64)> =
+            many_big.iter().map(|s| (s.as_str(), 0.0, 0.0)).collect();
+        // Exactly 4096 * 1024 = 4 MiB is allowed.
+        preflight_points(&big_refs).unwrap();
     }
 }

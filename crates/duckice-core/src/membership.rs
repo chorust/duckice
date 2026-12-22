@@ -15,7 +15,7 @@ use crate::geometry::PreparedRegion;
 /// Mask and task tables together may not exceed this per execution.
 pub const MAX_MEMBERSHIP_BYTES: u64 = 64 * 1024 * 1024;
 const POINT_ENTRY_BYTES: u64 = 96;
-const REGION_SLOT_BYTES: u64 = 8;
+const ENTITY_SLOT_BYTES: u64 = 8;
 
 /// Errors raised while building membership. Code 9 (resource) or 8/11 via
 /// [`GeometryError`].
@@ -56,6 +56,76 @@ impl From<GeometryError> for MembershipError {
 /// One grid point's region memberships, as indices into the region list.
 pub type RegionSet = Vec<u32>;
 
+/// One grid point's station memberships, as indices into the station list.
+pub type StationSet = Vec<u32>;
+
+/// Station membership table: `(lat_index, lon_index) -> station indices` (in
+/// input order), mirroring [`Membership`] so stations sharing a source grid
+/// cell or logical chunk decode once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PointMembership {
+    pub points: BTreeMap<(u64, u64), StationSet>,
+    pub total_stations: usize,
+}
+
+impl PointMembership {
+    /// Bytes the table accounts for: keys and station index slots.
+    pub fn accounted_bytes(&self) -> u64 {
+        let keys = self.points.len() as u64 * POINT_ENTRY_BYTES;
+        let slots: u64 = self
+            .points
+            .values()
+            .map(|set| set.len() as u64 * ENTITY_SLOT_BYTES)
+            .sum();
+        keys + slots
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+}
+
+/// Group resolved station `(lat_index, lon_index)` pairs into a
+/// [`PointMembership`] while preserving input order and enforcing
+/// [`MAX_MEMBERSHIP_BYTES`].
+pub fn build_point_membership(
+    resolved_points: &[(u64, u64)],
+) -> Result<PointMembership, MembershipError> {
+    build_point_membership_with_budget(resolved_points, MAX_MEMBERSHIP_BYTES)
+}
+
+pub(crate) fn build_point_membership_with_budget(
+    resolved_points: &[(u64, u64)],
+    max_bytes: u64,
+) -> Result<PointMembership, MembershipError> {
+    if resolved_points.len() > u32::MAX as usize {
+        return Err(MembershipError::Budget("too many points".into()));
+    }
+    let mut accounted = 0u64;
+    let mut membership = PointMembership {
+        points: BTreeMap::new(),
+        total_stations: resolved_points.len(),
+    };
+    for (station_idx, &(lat, lon)) in resolved_points.iter().enumerate() {
+        let is_new = !membership.points.contains_key(&(lat, lon));
+        let bytes = ENTITY_SLOT_BYTES + if is_new { POINT_ENTRY_BYTES } else { 0 };
+        accounted = accounted
+            .checked_add(bytes)
+            .filter(|bytes| *bytes <= max_bytes)
+            .ok_or_else(|| {
+                MembershipError::Budget(format!(
+                    "point membership table would exceed {max_bytes} bytes"
+                ))
+            })?;
+        membership
+            .points
+            .entry((lat, lon))
+            .or_default()
+            .push(station_idx as u32);
+    }
+    Ok(membership)
+}
+
 /// The membership table: `(lat_index, lon_index) -> region indices`, plus the
 /// per-region point counts used for scheduling.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -71,7 +141,7 @@ impl Membership {
         let sets: u64 = self
             .points
             .values()
-            .map(|set| set.len() as u64 * REGION_SLOT_BYTES)
+            .map(|set| set.len() as u64 * ENTITY_SLOT_BYTES)
             .sum();
         keys + sets + self.points_per_region.len() as u64 * 8
     }
@@ -131,7 +201,7 @@ pub fn build_membership<P: std::borrow::Borrow<(u64, u64, f64, f64)>>(
                 continue;
             }
             if regions[index].covers_point(lon_value, lat_value)? {
-                let bytes = REGION_SLOT_BYTES + if set.is_empty() { POINT_ENTRY_BYTES } else { 0 };
+                let bytes = ENTITY_SLOT_BYTES + if set.is_empty() { POINT_ENTRY_BYTES } else { 0 };
                 accounted = accounted
                     .checked_add(bytes)
                     .filter(|bytes| *bytes <= MAX_MEMBERSHIP_BYTES)
@@ -280,8 +350,20 @@ mod tests {
         membership.points.insert((0, 0), vec![0, 1]);
         assert_eq!(
             membership.accounted_bytes(),
-            POINT_ENTRY_BYTES + 2 * REGION_SLOT_BYTES
+            POINT_ENTRY_BYTES + 2 * ENTITY_SLOT_BYTES
         );
         assert!(membership.points.len() == 1 && !membership.is_empty());
+    }
+
+    #[test]
+    fn point_membership_groups_duplicate_grid_cells_in_input_order() {
+        let membership = build_point_membership(&[(1, 2), (3, 4), (1, 2)]).unwrap();
+        assert_eq!(membership.total_stations, 3);
+        assert_eq!(membership.points.get(&(1, 2)), Some(&vec![0, 2]));
+        assert_eq!(membership.points.get(&(3, 4)), Some(&vec![1]));
+        assert_eq!(
+            membership.accounted_bytes(),
+            2 * POINT_ENTRY_BYTES + 3 * ENTITY_SLOT_BYTES
+        );
     }
 }

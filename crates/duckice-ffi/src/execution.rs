@@ -25,7 +25,7 @@ use duckice_core::transport::{ExecutionContext, TransportConfig, TransportRuntim
 
 use crate::abi::{
     AbiError, Batch, CopiedRequest, Error, Request, ERROR_CANCELLED, ERROR_INTERNAL,
-    ERROR_RESOURCE, STATUS_BATCH, STATUS_END, STATUS_ERROR, STATUS_PENDING,
+    ERROR_RESOURCE, ERROR_SELECTION, STATUS_BATCH, STATUS_END, STATUS_ERROR, STATUS_PENDING,
 };
 #[cfg(feature = "test-probes")]
 use crate::probes;
@@ -170,6 +170,11 @@ impl BatchInput {
             batch,
             _storage: storage,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record(&self) -> &Batch {
+        &self.0.batch
     }
 }
 
@@ -816,8 +821,14 @@ pub unsafe extern "C" fn duckice_start(
         let runtime = unsafe { &*runtime };
         let request = unsafe { &*request };
         // Copy every borrowed C++ byte field before returning from start.
-        let copied = unsafe { request.copy_inputs() }
-            .map_err(|error| ScanError::internal(format!("invalid request: {error}")))?;
+        let copied = unsafe { request.copy_inputs() }.map_err(|error| match error {
+            AbiError::UnexpectedMatchFlag => ScanError::new(
+                ERROR_SELECTION,
+                "nearest match is only supported with point or points",
+            ),
+            AbiError::InputLimit(message) => ScanError::new(ERROR_RESOURCE, message),
+            _ => ScanError::internal(format!("invalid request: {error}")),
+        })?;
         let execution = begin_scan_execution(&runtime.database)?;
         let scan = DuckIceScan::from_request(
             copied,
@@ -1036,19 +1047,23 @@ mod tests {
         Request {
             abi: ABI_VERSION,
             size: size_of::<Request>() as u32,
-            // Synthetic op: production ops (3/4/5) get a reader producer attached in start.
+            // Synthetic op: production ops (3/4/5/6) get a reader producer attached in start.
             op: 77,
             flags: 0,
             source: empty_bytes(),
             catalog_url: empty_bytes(),
             snapshot_id: empty_bytes(),
             variable: empty_bytes(),
+            variables: ptr::null(),
+            variable_count: 0,
             init_us: 0,
             min_sec: 0,
             max_sec: 3600,
             xy: [0.0; 4],
             regions: ptr::null(),
             region_count: 0,
+            points: ptr::null(),
+            point_count: 0,
         }
     }
 
@@ -1502,6 +1517,79 @@ mod tests {
         assert_eq!(status, STATUS_END);
         assert!(error.is_null());
         finish_scan(scan, runtime);
+    }
+
+    #[test]
+    fn start_reports_invalid_match_and_input_limits_synchronously() {
+        use crate::abi::{Point, FLAG_MATCH_NEAREST, FLAG_WIDE_VARIABLES, OP_BBOX, OP_POINTS};
+        use duckice_core::request::{MAX_POINTS, MAX_VARIABLES, PER_POINT_MAX_ID_BYTES};
+
+        let mut runtime = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        assert_eq!(
+            unsafe { duckice_runtime_create(&mut runtime, &mut error) },
+            STATUS_OK
+        );
+        let invalid_match = Request {
+            op: OP_BBOX,
+            flags: FLAG_MATCH_NEAREST,
+            ..request()
+        };
+        let variables = [empty_bytes(); MAX_VARIABLES + 1];
+        let too_many_variables = Request {
+            op: OP_BBOX,
+            flags: FLAG_WIDE_VARIABLES,
+            variables: variables.as_ptr(),
+            variable_count: variables.len() as u64,
+            ..request()
+        };
+        let oversized_id = [b'a'; PER_POINT_MAX_ID_BYTES as usize + 1];
+        let point = Point {
+            id: Bytes {
+                ptr: oversized_id.as_ptr(),
+                len: 1,
+            },
+            latitude: 0.0,
+            longitude: 0.0,
+        };
+        let points = [point; MAX_POINTS + 1];
+        let too_many_points = Request {
+            op: OP_POINTS,
+            points: points.as_ptr(),
+            point_count: points.len() as u64,
+            ..request()
+        };
+        let oversized_point = Point {
+            id: Bytes {
+                len: oversized_id.len() as u64,
+                ..point.id
+            },
+            ..point
+        };
+        let too_long_id = Request {
+            op: OP_POINTS,
+            points: &oversized_point,
+            point_count: 1,
+            ..request()
+        };
+        for (request, code) in [
+            (invalid_match, ERROR_SELECTION),
+            (too_many_variables, ERROR_RESOURCE),
+            (too_many_points, ERROR_RESOURCE),
+            (too_long_id, ERROR_RESOURCE),
+        ] {
+            let mut scan = ptr::null_mut();
+            // SAFETY: The request and its borrowed fields live through this call.
+            assert_eq!(
+                unsafe { duckice_start(runtime, &request, &mut scan, &mut error) },
+                STATUS_ERROR
+            );
+            assert!(scan.is_null());
+            assert!(!error.is_null());
+            assert_eq!(unsafe { (*error).code }, code);
+            unsafe { duckice_free_error(error) };
+        }
+        unsafe { duckice_runtime_destroy(runtime) };
     }
 
     #[test]

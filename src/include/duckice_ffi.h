@@ -21,6 +21,12 @@ typedef struct DuckIceRegion {
     DuckIceBytes wkb;
 } DuckIceRegion;
 
+typedef struct DuckIcePoint {
+    DuckIceBytes id;
+    double latitude;
+    double longitude;
+} DuckIcePoint;
+
 typedef struct DuckIceRequest {
     uint32_t abi;
     uint32_t size;
@@ -30,12 +36,16 @@ typedef struct DuckIceRequest {
     DuckIceBytes catalog_url;
     DuckIceBytes snapshot_id;
     DuckIceBytes variable;
+    const DuckIceBytes *variables;
+    uint64_t variable_count;
     int64_t init_us;
     int64_t min_sec;
     int64_t max_sec;
     double xy[4];
     const DuckIceRegion *regions;
     uint64_t region_count;
+    const DuckIcePoint *points;
+    uint64_t point_count;
 } DuckIceRequest;
 
 typedef struct DuckIceColumn {
@@ -62,7 +72,7 @@ typedef struct DuckIceError {
 } DuckIceError;
 
 enum DuckIceAbiVersion {
-    DUCKICE_ABI_VERSION = 1,
+    DUCKICE_ABI_VERSION = 2,
 };
 
 enum DuckIceStatus {
@@ -76,6 +86,8 @@ enum DuckIceStatus {
 enum DuckIceRequestFlags {
     DUCKICE_FLAG_COLLECTION_ID = 1,
     DUCKICE_FLAG_EXPLICIT_SNAPSHOT = 2,
+    DUCKICE_FLAG_MATCH_NEAREST = 4,
+    DUCKICE_FLAG_WIDE_VARIABLES = 8,
 };
 
 enum DuckIceOperation {
@@ -84,9 +96,10 @@ enum DuckIceOperation {
     DUCKICE_OP_POINT = 3,
     DUCKICE_OP_BBOX = 4,
     DUCKICE_OP_REGIONS = 5,
+    DUCKICE_OP_POINTS = 6,
 #ifdef DUCKICE_TESTING
-    DUCKICE_OP_TEST_HTTPS = 6,
-    DUCKICE_OP_TEST_GEOS = 7,
+    DUCKICE_OP_TEST_HTTPS = 100,
+    DUCKICE_OP_TEST_GEOS = 101,
 #endif
 };
 
@@ -114,6 +127,8 @@ enum DuckIceErrorCode {
 };
 
 uint32_t duckice_validate_source(DuckIceBytes source, DuckIceBytes catalog);
+uint32_t duckice_validate_point_id(DuckIceBytes id);
+uint32_t duckice_validate_wide_variable_name(DuckIceBytes name);
 uint32_t duckice_runtime_create(DuckIceRuntime **out, DuckIceError **err);
 void duckice_runtime_destroy(DuckIceRuntime *runtime);
 uint32_t duckice_start(
@@ -135,12 +150,26 @@ void duckice_free_error(DuckIceError *err);
 } /* extern "C" */
 
 static_assert(sizeof(DuckIceBytes) == 16, "DuckIceBytes layout changed");
+static_assert(alignof(DuckIceBytes) == 8, "DuckIceBytes alignment changed");
 static_assert(sizeof(DuckIceRegion) == 32, "DuckIceRegion layout changed");
-static_assert(sizeof(DuckIceRequest) == 152, "DuckIceRequest layout changed");
-static_assert(offsetof(DuckIceRequest, regions) == 136, "DuckIceRequest.regions offset changed");
+static_assert(alignof(DuckIceRegion) == 8, "DuckIceRegion alignment changed");
+static_assert(sizeof(DuckIcePoint) == 32, "DuckIcePoint layout changed");
+static_assert(alignof(DuckIcePoint) == 8, "DuckIcePoint alignment changed");
+static_assert(offsetof(DuckIcePoint, id) == 0, "DuckIcePoint.id offset changed");
+static_assert(offsetof(DuckIcePoint, latitude) == 16, "DuckIcePoint.latitude offset changed");
+static_assert(offsetof(DuckIcePoint, longitude) == 24, "DuckIcePoint.longitude offset changed");
+static_assert(sizeof(DuckIceRequest) == 184, "DuckIceRequest layout changed");
+static_assert(alignof(DuckIceRequest) == 8, "DuckIceRequest alignment changed");
+static_assert(offsetof(DuckIceRequest, variables) == 80, "DuckIceRequest.variables offset changed");
+static_assert(offsetof(DuckIceRequest, init_us) == 96, "DuckIceRequest.init_us offset changed");
+static_assert(offsetof(DuckIceRequest, regions) == 152, "DuckIceRequest.regions offset changed");
+static_assert(offsetof(DuckIceRequest, points) == 168, "DuckIceRequest.points offset changed");
 static_assert(sizeof(DuckIceColumn) == 56, "DuckIceColumn layout changed");
+static_assert(alignof(DuckIceColumn) == 8, "DuckIceColumn alignment changed");
 static_assert(sizeof(DuckIceBatch) == 24, "DuckIceBatch layout changed");
+static_assert(alignof(DuckIceBatch) == 8, "DuckIceBatch alignment changed");
 static_assert(sizeof(DuckIceError) == 24, "DuckIceError layout changed");
+static_assert(alignof(DuckIceError) == 8, "DuckIceError alignment changed");
 #endif
 
 #endif /* DUCKICE_FFI_H */

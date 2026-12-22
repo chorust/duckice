@@ -1,0 +1,395 @@
+# DuckIce 002 offline SQL bind, DESCRIBE, and PREPARE contract tests.
+# Requires no network access: verifies all 6 output schemas and rejection rules.
+require duckice
+
+# 1. Single-variable point schema (001 compatibility, 10 columns)
+query TT
+SELECT column_name, column_type FROM (
+  DESCRIBE SELECT * FROM read_icechunk(
+    'https://example.invalid/repo.icechunk',
+    variable := 'temperature_2m',
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours := 4,
+    latitude := 0.0,
+    longitude := 0.0
+  )
+)
+----
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+variable	VARCHAR
+units	VARCHAR
+init_time	TIMESTAMP WITH TIME ZONE
+lead_time_sec	BIGINT
+valid_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+longitude	DOUBLE
+value	FLOAT
+
+# 2. Single-variable batch points schema (13 columns)
+query TT
+SELECT column_name, column_type FROM (
+  DESCRIBE SELECT * FROM read_icechunk(
+    'https://example.invalid/repo.icechunk',
+    variable := 'temperature_2m',
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours := 4,
+    points := [struct_pack(id := 's1', latitude := 34.25, longitude := 108.95)]
+  )
+)
+----
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+variable	VARCHAR
+units	VARCHAR
+init_time	TIMESTAMP WITH TIME ZONE
+lead_time_sec	BIGINT
+valid_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+longitude	DOUBLE
+value	FLOAT
+point_id	VARCHAR
+requested_latitude	DOUBLE
+requested_longitude	DOUBLE
+
+# 3. Wide multi-variable point/bbox schema (7 + N columns)
+query TT
+SELECT column_name, column_type FROM (
+  DESCRIBE SELECT * FROM read_icechunk(
+    'https://example.invalid/repo.icechunk',
+    variables := ['temperature_2m', 'wind_u_10m', 'wind_v_10m'],
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours := 4,
+    bbox := [0.0, 0.0, 1.0, 1.0]
+  )
+)
+----
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+init_time	TIMESTAMP WITH TIME ZONE
+lead_time_sec	BIGINT
+valid_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+longitude	DOUBLE
+temperature_2m	FLOAT
+wind_u_10m	FLOAT
+wind_v_10m	FLOAT
+
+# 4. Wide multi-variable batch points schema (10 + N columns)
+query TT
+SELECT column_name, column_type FROM (
+  DESCRIBE SELECT * FROM read_icechunk(
+    'https://example.invalid/repo.icechunk',
+    variables := ['temperature_2m', 'wind_u_10m'],
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours := 4,
+    points := [struct_pack(id := 's1', latitude := 0.1, longitude := 0.2)]
+  )
+)
+----
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+init_time	TIMESTAMP WITH TIME ZONE
+lead_time_sec	BIGINT
+valid_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+longitude	DOUBLE
+point_id	VARCHAR
+requested_latitude	DOUBLE
+requested_longitude	DOUBLE
+temperature_2m	FLOAT
+wind_u_10m	FLOAT
+
+# 5. Wide multi-variable regions schema (8 + N columns)
+query TT
+SELECT column_name, column_type FROM (
+  DESCRIBE SELECT * FROM read_icechunk_regions(
+    'https://example.invalid/repo.icechunk',
+    variables := ['temperature_2m', 'wind_u_10m'],
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours := 4,
+    region_crs := 'grid_lonlat',
+    regions := [struct_pack(id := 'r1', wkb := from_hex('0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000'))]
+  )
+)
+----
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+init_time	TIMESTAMP WITH TIME ZONE
+lead_time_sec	BIGINT
+valid_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+longitude	DOUBLE
+region_id	VARCHAR
+temperature_2m	FLOAT
+wind_u_10m	FLOAT
+
+# Single-element variables list still yields wide schema (no variable/units/value columns)
+query TT
+SELECT column_name, column_type FROM (
+  DESCRIBE SELECT * FROM read_icechunk(
+    'https://example.invalid/repo.icechunk',
+    variables := ['temperature_2m'],
+    init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+    lead_hours := 4,
+    latitude := 0.0,
+    longitude := 0.0
+  )
+)
+----
+repo_uri	VARCHAR
+snapshot_id	VARCHAR
+init_time	TIMESTAMP WITH TIME ZONE
+lead_time_sec	BIGINT
+valid_time	TIMESTAMP WITH TIME ZONE
+latitude	DOUBLE
+longitude	DOUBLE
+temperature_2m	FLOAT
+
+# PREPARE works offline without touching the network
+statement ok
+PREPARE wide_pts AS SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := ['temperature_2m', 'wind_u_10m'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := [struct_pack(id := 's1', latitude := 0.1, longitude := 0.2)]
+);
+
+statement ok
+DEALLOCATE wide_pts;
+
+# Bind-time rejections: variable XOR variables
+statement error [(?i)either variable or variables]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  variables := ['temperature_2m'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  latitude := 0.0, longitude := 0.0
+)
+
+statement error [(?i)requires either variable or variables]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  latitude := 0.0, longitude := 0.0
+)
+
+statement error [(?i)explicit NULL]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := NULL,
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  latitude := 0.0, longitude := 0.0
+)
+
+statement error [(?i)at least one variable]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := []::VARCHAR[],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  latitude := 0.0, longitude := 0.0
+)
+
+# > 64 variables rejected
+statement error [(?i)maximum of 64]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := list_transform(range(65), lambda i: 'v' || i::VARCHAR),
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  latitude := 0.0, longitude := 0.0
+)
+
+# Case-insensitive duplicate variables rejected
+statement error [(?i)unique]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := ['t2m', 'T2M'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  latitude := 0.0, longitude := 0.0
+)
+
+# Metadata column collisions rejected (case-insensitive)
+statement error [(?i)collides with a wide-table metadata column]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := ['Latitude'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  latitude := 0.0, longitude := 0.0
+)
+
+statement error [(?i)collides with a wide-table metadata column]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := ['POINT_ID'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := [struct_pack(id := 's1', latitude := 0.0, longitude := 0.0)]
+)
+
+statement error [(?i)collides with a wide-table metadata column]
+SELECT * FROM read_icechunk_regions(
+  'https://example.invalid/repo.icechunk',
+  variables := ['region_id'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  region_crs := 'grid_lonlat',
+  regions := [struct_pack(id := 'r1', wkb := from_hex('0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000'))]
+)
+
+# Spatial selection exclusivity and match rules
+statement error [(?i)exactly one spatial selection]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  latitude := 0.0, longitude := 0.0,
+  points := [struct_pack(id := 's1', latitude := 0.0, longitude := 0.0)]
+)
+
+statement error [(?i)only supported with point or points]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  bbox := [0.0, 0.0, 1.0, 1.0],
+  match := 'nearest'
+)
+
+statement error [(?i)exact]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := [struct_pack(id := 's1', latitude := 0.0, longitude := 0.0)],
+  match := 'fuzzy'
+)
+
+statement error [(?i)between 1 and 4096 points]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := []::STRUCT(id VARCHAR, latitude DOUBLE, longitude DOUBLE)[]
+)
+
+statement error [(?i)unique]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := [struct_pack(id := 'dup', latitude := 0.0, longitude := 0.0), struct_pack(id := 'dup', latitude := 1.0, longitude := 1.0)]
+)
+
+statement error [(?i)non-blank]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := [struct_pack(id := '   ', latitude := 0.0, longitude := 0.0)]
+)
+
+statement error [\[-180, 180\)]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := [struct_pack(id := 's1', latitude := 0.0, longitude := 180.0)]
+)
+
+statement error [(?i)maximum of 4096]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := list_transform(range(4097), lambda i: struct_pack(id := 's' || i::VARCHAR, latitude := 0.0, longitude := 0.0))
+)
+
+statement error [(?i)1024 bytes]
+SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := [struct_pack(id := repeat('a', 1025), latitude := 0.0, longitude := 0.0)]
+)
+
+# These inputs must fail during binding even when the repository is unreachable.
+statement error [(?i)control character]
+DESCRIBE SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := ['bad' || chr(159) || 'name'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 0,
+  latitude := 0, longitude := 0
+)
+
+# Legacy variable names keep 001's binding behavior.
+statement ok
+PREPARE legacy_variable_name AS SELECT value FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'legacy' || chr(159) || 'name',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 0,
+  latitude := 0, longitude := 0
+);
+
+statement error [(?i)non-blank]
+PREPARE unicode_blank_point AS SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 0,
+  points := [struct_pack(id := chr(160) || chr(8195), latitude := 0, longitude := 0)]
+);
+
+statement error [(?i)must not be NULL]
+DESCRIBE SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variable := 'temperature_2m',
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 0,
+  points := [struct_pack(id := 's1', latitude := NULL, longitude := 0)]
+)
+
+statement error [(?i)named parameter.*points]
+DESCRIBE SELECT * FROM read_icechunk_regions(
+  'https://example.invalid/repo.icechunk', variables := ['temperature_2m'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours := 0,
+  points := [struct_pack(id := 's1', latitude := 0, longitude := 0)]
+)
+
+statement error [(?i)named parameter.*match]
+DESCRIBE SELECT * FROM read_icechunk_regions(
+  'https://example.invalid/repo.icechunk', variables := ['temperature_2m'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours := 0, match := 'nearest'
+)
+
+# External access disabled rejects wide & batch-point DESCRIBE offline
+statement ok
+SET enable_external_access = false;
+
+statement error [(?i)external access is disabled]
+DESCRIBE SELECT * FROM read_icechunk(
+  'https://example.invalid/repo.icechunk',
+  variables := ['temperature_2m', 'wind_u_10m'],
+  init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00',
+  lead_hours := 4,
+  points := [struct_pack(id := 's1', latitude := 0.0, longitude := 0.0)]
+)

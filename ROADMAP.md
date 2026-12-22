@@ -6,7 +6,8 @@ DuckIce 让 DuckDB 用户直接读取指定版本的 Icechunk 数组。首个交
 
 ## 当前进度
 
-已完成 M0–M3 并发布 `v0.1.2`（`linux_arm64`），在 GitHub Actions 上为 DuckDB `v1.5.4`、`v1.5.5`、`v1.5.6` 和 `v2.0.0` 全量通过离线回归与公开 GFS 基准验收（见 [验收记录](specs/001-read-icechunk/evidence/acceptance.md)）。下一步待从下方“后续候选”中选定 `002` 迭代方向。
+- `v0.1.2`（`linux_arm64`）：完成 M0–M3，在 GitHub Actions 上为 DuckDB `v1.5.4`–`v2.0.0` 全量通过离线回归与公开 GFS 基准验收（见 [验收记录](specs/001-read-icechunk/evidence/acceptance.md)）。
+- `002-batch-points-multivariable` 已通过 DuckDB v1.5.5 本地离线回归和公开 GFS 基准，待四版本发布验收。`read_icechunk` 支持批量站点、周期经度最近邻与块复用。`read_icechunk` 和 `read_icechunk_regions` 均支持 1–64 个同网格变量的宽表扫描。[验收记录](specs/002-batch-points-multivariable/tasks.md#本地验收记录)
 
 ## v0.1.x · 从远程仓库到区域统计（已完成）
 
@@ -23,7 +24,7 @@ DuckIce 让 DuckDB 用户直接读取指定版本的 Icechunk 数组。首个交
 
 按用户收益和前置依赖排序，尚未分配版本。
 
-1. **批量站点与多变量**。相邻站点共享读取，返回请求位置与实际源格点。多变量先支持同网格、同时间轴。
+1. **批量站点与多变量**（已在 `002` 实现，待发版）。相邻站点共享读取，返回请求位置与实际源格点；同网格同时间轴支持 `variables` 宽表扫描。
 2. **可复现的日常任务**。增加快照历史、预计格点和逻辑块数量，再支持多起报、分析场、集合成员和气压层。每个新增维度都要在结果中可追踪。
 3. **区域采样与加权**。分别定义代表点最近采样、距离和面积权重。验证空区域、部分覆盖以及缺测时的分母。
 4. **更多数据源和网格**。逐项验证本地仓库、带凭证存储、跨日界线、投影与非结构网格、外部虚拟块和解码器。

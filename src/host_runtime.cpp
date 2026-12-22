@@ -124,6 +124,15 @@ BoundRequest::BoundRequest(const DuckIceRequest &request_p) : BoundRequest() {
 	if (request_p.variable.len > 0 && p) {
 		variable.assign(reinterpret_cast<const char *>(p), request_p.variable.len);
 	}
+	variables.reserve(request_p.variable_count);
+	for (uint64_t i = 0; i < request_p.variable_count; i++) {
+		const DuckIceBytes &entry = request_p.variables[i];
+		std::string name;
+		if (entry.len > 0 && entry.ptr) {
+			name.assign(reinterpret_cast<const char *>(entry.ptr), entry.len);
+		}
+		variables.push_back(std::move(name));
+	}
 	for (uint64_t i = 0; i < request_p.region_count; i++) {
 		const DuckIceRegion &region = request_p.regions[i];
 		std::string id;
@@ -135,6 +144,17 @@ BoundRequest::BoundRequest(const DuckIceRequest &request_p) : BoundRequest() {
 			wkb.assign(reinterpret_cast<const char *>(region.wkb.ptr), region.wkb.len);
 		}
 		regions.emplace_back(std::move(id), std::move(wkb));
+	}
+	points.reserve(request_p.point_count);
+	for (uint64_t i = 0; i < request_p.point_count; i++) {
+		const DuckIcePoint &pt = request_p.points[i];
+		PointEntry entry;
+		if (pt.id.len > 0 && pt.id.ptr) {
+			entry.id.assign(reinterpret_cast<const char *>(pt.id.ptr), pt.id.len);
+		}
+		entry.latitude = pt.latitude;
+		entry.longitude = pt.longitude;
+		points.push_back(std::move(entry));
 	}
 	request = request_p;
 	RebindPointers();
@@ -149,7 +169,9 @@ BoundRequest &BoundRequest::operator=(BoundRequest &&other) noexcept {
 	catalog_url = std::move(other.catalog_url);
 	snapshot_id = std::move(other.snapshot_id);
 	variable = std::move(other.variable);
+	variables = std::move(other.variables);
 	regions = std::move(other.regions);
+	points = std::move(other.points);
 	request = other.request;
 	RebindPointers();
 	return *this;
@@ -162,6 +184,16 @@ void BoundRequest::RebindPointers() {
 	AssignBytes(request.catalog_url, catalog_url);
 	AssignBytes(request.snapshot_id, snapshot_id);
 	AssignBytes(request.variable, variable);
+	variable_records.clear();
+	variable_records.reserve(variables.size());
+	for (auto &name : variables) {
+		DuckIceBytes record;
+		memset(&record, 0, sizeof(record));
+		AssignBytes(record, name);
+		variable_records.push_back(record);
+	}
+	request.variables = variable_records.empty() ? nullptr : variable_records.data();
+	request.variable_count = variable_records.size();
 	region_records.clear();
 	region_records.reserve(regions.size());
 	for (auto &region : regions) {
@@ -173,6 +205,18 @@ void BoundRequest::RebindPointers() {
 	}
 	request.regions = region_records.empty() ? nullptr : region_records.data();
 	request.region_count = region_records.size();
+	point_records.clear();
+	point_records.reserve(points.size());
+	for (auto &pt : points) {
+		DuckIcePoint record;
+		memset(&record, 0, sizeof(record));
+		AssignBytes(record.id, pt.id);
+		record.latitude = pt.latitude;
+		record.longitude = pt.longitude;
+		point_records.push_back(record);
+	}
+	request.points = point_records.empty() ? nullptr : point_records.data();
+	request.point_count = point_records.size();
 }
 
 std::unique_ptr<BoundRequest> BoundRequest::Copy() const {
@@ -191,7 +235,8 @@ bool BoundRequest::Equals(const BoundRequest &other) const {
 		}
 	}
 	return source == other.source && catalog_url == other.catalog_url && snapshot_id == other.snapshot_id &&
-	       variable == other.variable && regions == other.regions;
+	       variable == other.variable && variables == other.variables && regions == other.regions &&
+	       points == other.points;
 }
 
 //===----------------------------------------------------------------------===//

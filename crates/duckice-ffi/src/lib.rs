@@ -1,8 +1,8 @@
-//! DuckIce internal C ABI v1 (`extern "C"`, `duckice_`-prefixed symbols),
+//! DuckIce internal C ABI v2 (`extern "C"`, `duckice_`-prefixed symbols),
 //! consumed by the C++ DuckDB table-function layer.
 //!
 //! The ABI record layouts, ownership rules and error codes are specified in
-//! `specs/001-read-icechunk/contracts/ffi-interface.md`; the mirrored C
+//! `specs/002-batch-points-multivariable/contracts/ffi-interface.md`; the mirrored C
 //! declarations live in `src/include/duckice_ffi.h`. This crate is built as a
 //! `staticlib` so the extension links it directly.
 //!
@@ -10,7 +10,7 @@
 //! * `execution` — runtime/scan handles, request copying, the bounded batch
 //!   queue, cancellation and panic isolation (T011).
 
-use duckice_core as _;
+use duckice_core::request::{validate_point_id, RequestError, Source, VariableList};
 
 mod abi;
 mod catalog_ops;
@@ -19,8 +19,43 @@ mod execution;
 mod probes;
 mod read_ops;
 
-/// ABI version recorded in `ffi-interface.md` (`abi=1`).
-pub const ABI_VERSION: u32 = 1;
+/// ABI version recorded in `specs/002-batch-points-multivariable/contracts/ffi-interface.md` (`abi=2`).
+pub const ABI_VERSION: u32 = 2;
+
+/// Decode ABI text while borrowing the caller's buffer.
+///
+/// # Safety
+/// A non-empty range must stay readable while the string is borrowed.
+unsafe fn text(bytes: &abi::Bytes) -> Option<&str> {
+    std::str::from_utf8(unsafe { bytes.as_slice().ok()? }).ok()
+}
+
+/// # Safety
+/// A non-empty range must stay readable during this call.
+unsafe fn validate_selection_text(
+    bytes: abi::Bytes,
+    validate: fn(&str) -> Result<(), RequestError>,
+) -> u32 {
+    std::panic::catch_unwind(|| match unsafe { text(&bytes) } {
+        Some(value) => validate(value).map_or_else(|error| error.ffi_code(), |()| 0),
+        None => abi::ERROR_SELECTION,
+    })
+    .unwrap_or(abi::ERROR_INTERNAL)
+}
+
+/// # Safety
+/// A non-empty ID buffer must stay readable during this call.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn duckice_validate_point_id(id: abi::Bytes) -> u32 {
+    unsafe { validate_selection_text(id, validate_point_id) }
+}
+
+/// # Safety
+/// A non-empty name buffer must stay readable during this call.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn duckice_validate_wide_variable_name(name: abi::Bytes) -> u32 {
+    unsafe { validate_selection_text(name, VariableList::validate_name) }
+}
 
 /// Offline URL/source validation shared by the DuckDB bind callbacks.
 /// A null catalog pointer represents an omitted catalog URL.
@@ -32,17 +67,6 @@ pub(crate) unsafe extern "C" fn duckice_validate_source(
     source: abi::Bytes,
     catalog: abi::Bytes,
 ) -> u32 {
-    unsafe fn text(bytes: &abi::Bytes) -> Option<&str> {
-        let len = usize::try_from(bytes.len).ok()?;
-        if len == 0 {
-            return Some("");
-        }
-        if bytes.ptr.is_null() || len > isize::MAX as usize {
-            return None;
-        }
-        // The caller holds the buffers through the enclosing FFI call.
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes.ptr, len) }).ok()
-    }
     std::panic::catch_unwind(|| {
         let Some(source) = (unsafe { text(&source) }) else {
             return abi::ERROR_SOURCE;
@@ -54,7 +78,7 @@ pub(crate) unsafe extern "C" fn duckice_validate_source(
         } else {
             return abi::ERROR_SOURCE;
         };
-        match duckice_core::request::Source::from_sql_inputs(source, catalog_url) {
+        match Source::from_sql_inputs(source, catalog_url) {
             Ok(_) => 0,
             Err(error) => error.ffi_code(),
         }
