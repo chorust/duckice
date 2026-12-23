@@ -465,15 +465,30 @@ fn region_selection(request: &CopiedRequest) -> Result<RegionSelection, ScanErro
         });
     }
     // Validate every region's WKB rules (lon/lat bounds, pole contact,
-    // antimeridian span/step) and GEOS topology before any network request.
-    let _validated = duckice_core::geometry::prepare_regions(&regions)
-        .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
-    Ok(RegionSelection { regions, ids })
+    // antimeridian span/step) and GEOS topology once before any network request.
+    let envelopes = duckice_core::geometry::validate_regions_preflight(&regions)
+        .map_err(|e| ScanError::new(e.code(), e.to_string()))?
+        .into_iter()
+        .map(
+            |(min_lon, min_lat, max_lon, max_lat)| duckice_core::membership::Envelope {
+                min_lon,
+                min_lat,
+                max_lon,
+                max_lat,
+            },
+        )
+        .collect();
+    Ok(RegionSelection {
+        regions,
+        ids,
+        envelopes,
+    })
 }
 
 struct RegionSelection {
     regions: Vec<duckice_core::request::RegionInput>,
     ids: Vec<String>,
+    envelopes: Vec<duckice_core::membership::Envelope>,
 }
 
 async fn submit_window(
@@ -509,39 +524,31 @@ impl From<duckice_core::reader::ReaderError> for ScanError {
 }
 
 // Prepare region membership against the same axes used to plan the read.
-fn select_regions(
+async fn select_regions(
     axes: &GridAxes,
     region: RegionSelection,
+    wrapped_lon: bool,
     execution: &duckice_core::transport::ExecutionContext,
     runtime_execution: &duckice_core::runtime::Execution,
 ) -> Result<MultiSelection, ScanError> {
-    let membership = {
-        let prepared = duckice_core::geometry::prepare_regions(&region.regions)
-            .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
-        let envelopes: Vec<duckice_core::membership::Envelope> =
-            duckice_core::geometry::envelopes(&prepared)
-                .map_err(|e| ScanError::new(e.code(), e.to_string()))?
-                .into_iter()
-                .map(
-                    |(min_lon, min_lat, max_lon, max_lat)| duckice_core::membership::Envelope {
-                        min_lon,
-                        min_lat,
-                        max_lon,
-                        max_lat,
-                    },
-                )
-                .collect();
-        let points = axes
-            .latitude
-            .iter()
-            .flat_map(|(lat_index, lat_value)| {
-                axes.longitude.iter().map(move |(lon_index, lon_value)| {
-                    (*lat_index, *lon_index, *lat_value, *lon_value)
-                })
-            })
-            .take_while(|_| !execution.is_cancelled() && runtime_execution.check_active().is_ok());
-        let membership = duckice_core::membership::build_membership(points, &prepared, &envelopes)
-            .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
+    let lat_values: Vec<f64> = axes.latitude.iter().map(|(_, v)| *v).collect();
+    let lon_values: Vec<f64> = axes.longitude.iter().map(|(_, v)| *v).collect();
+    let exec = execution.clone();
+    let rt_exec = runtime_execution.clone();
+    let membership = tokio::task::spawn_blocking(move || {
+        duckice_core::membership::build_membership_for_regions(
+            &lat_values,
+            &lon_values,
+            wrapped_lon,
+            &region.regions,
+            &region.envelopes,
+            || exec.is_cancelled() || rt_exec.check_active().is_err(),
+        )
+    })
+    .await
+    .map_err(|e| ScanError::new(ERROR_INTERNAL, format!("region membership task failed: {e}")))?
+    .map_err(|e| ScanError::new(e.code(), e.to_string()))?;
+    let Some(membership) = membership else {
         if execution.is_cancelled() {
             return Err(ScanError::new(
                 crate::abi::ERROR_CANCELLED,
@@ -551,7 +558,10 @@ fn select_regions(
         runtime_execution
             .check_active()
             .map_err(|e| ScanError::new(ERROR_RESOURCE, e.to_string()))?;
-        membership
+        return Err(ScanError::new(
+            crate::abi::ERROR_CANCELLED,
+            "scan cancelled",
+        ));
     };
     Ok(MultiSelection::Regions {
         membership,
@@ -649,7 +659,14 @@ pub(crate) fn start_read(
         let (selection, axes) = match selection {
             DecodedSelection::Regions(region) => {
                 let axes = MultiReader::read_axes(&store, statistic).await?;
-                let selection = select_regions(&axes, region, &execution, &runtime_execution)?;
+                let selection = select_regions(
+                    &axes,
+                    region,
+                    statistic.is_some(),
+                    &execution,
+                    &runtime_execution,
+                )
+                .await?;
                 (selection, Some(axes))
             }
             DecodedSelection::Point { lat, lon, mode } => (MultiSelection::Point { lat, lon, mode }, None),

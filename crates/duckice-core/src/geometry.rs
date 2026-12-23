@@ -107,13 +107,88 @@ impl PreparedRegion {
         Ok(Self { geometry, prepared })
     }
 
+    /// Build a prepared region from WKB that already passed
+    /// [`validate_regions_preflight`].
+    pub(crate) fn new_prepared_only(wkb: &[u8]) -> Result<Self, GeometryError> {
+        let geometry = geos::Geometry::new_from_wkb(wkb)
+            .map_err(|error| GeometryError::RegionInput(format!("cannot parse WKB: {error}")))?;
+        // Both values borrow this thread's GEOS context. They are stored
+        // together and dropped in reverse order (prepared first, then the
+        // geometry), so the prepared form never outlives its geometry.
+        let prepared = unsafe {
+            std::mem::transmute::<geos::PreparedGeometry<'_>, geos::PreparedGeometry<'static>>(
+                geometry.to_prepared_geom().map_err(internal)?,
+            )
+        };
+        Ok(Self { geometry, prepared })
+    }
+
     /// Prepared `covers` for one grid point (lon, lat). `GEOSPreparedCovers_r`
     /// returning 2 surfaces as `Internal`, never as `false`.
     pub fn covers_point(&self, lon: f64, lat: f64) -> Result<bool, GeometryError> {
-        let point =
-            geos::Geometry::new_from_wkt(&format!("POINT ({lon} {lat})")).map_err(internal)?;
+        let mut seq = geos::CoordSeq::new(1, geos::CoordType::XY).map_err(internal)?;
+        seq.set_x(0, lon).map_err(internal)?;
+        seq.set_y(0, lat).map_err(internal)?;
+        let point = geos::Geometry::create_point(seq).map_err(internal)?;
         self.prepared.covers(&point).map_err(internal)
     }
+}
+
+fn geometry_envelope(geometry: &geos::Geometry) -> Result<(f64, f64, f64, f64), GeometryError> {
+    let envelope = geometry.envelope().map_err(internal)?;
+    // A polygon envelope is walked through its exterior ring (a
+    // LineString, whose coordinate sequence is directly readable); a
+    // degenerate envelope is a Point and is read as-is.
+    let coords = if envelope.geometry_type().map_err(internal)? == geos::GeometryTypes::Polygon {
+        envelope
+            .get_exterior_ring()
+            .map_err(internal)?
+            .get_coord_seq()
+            .map_err(internal)?
+    } else {
+        envelope.get_coord_seq().map_err(internal)?
+    };
+    let n = coords.size().map_err(internal)?;
+    let (mut min_lon, mut min_lat, mut max_lon, mut max_lat) =
+        (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for index in 0..n {
+        let x = coords.get_x(index).map_err(internal)?;
+        let y = coords.get_y(index).map_err(internal)?;
+        min_lon = min_lon.min(x);
+        max_lon = max_lon.max(x);
+        min_lat = min_lat.min(y);
+        max_lat = max_lat.max(y);
+    }
+    Ok((min_lon, min_lat, max_lon, max_lat))
+}
+
+/// Validate every region's WKB rules, GEOS topology, and non-emptiness
+/// without building `PreparedGeometry`, returning each region's envelope.
+pub fn validate_regions_preflight(
+    regions: &[RegionInput],
+) -> Result<Vec<(f64, f64, f64, f64)>, GeometryError> {
+    regions
+        .iter()
+        .map(|region| {
+            crate::wkb::parse(&region.wkb).map_err(|error| match error.code() {
+                crate::wkb::ErrorCode::Resource => GeometryError::Resource(error.to_string()),
+                _ => GeometryError::RegionInput(error.to_string()),
+            })?;
+            let geometry = geos::Geometry::new_from_wkb(&region.wkb).map_err(|error| {
+                GeometryError::RegionInput(format!("cannot parse WKB: {error}"))
+            })?;
+            if !geometry.is_valid().map_err(internal)? {
+                let reason = geometry.is_valid_reason().unwrap_or_default();
+                return Err(GeometryError::RegionInput(format!(
+                    "geometry is not topologically valid: {reason}"
+                )));
+            }
+            if geometry.is_empty().map_err(internal)? {
+                return Err(GeometryError::RegionInput("geometry is empty".to_owned()));
+            }
+            geometry_envelope(&geometry)
+        })
+        .collect()
 }
 
 /// Bounding boxes of the regions in input order, from the envelope's
@@ -122,35 +197,7 @@ impl PreparedRegion {
 pub fn envelopes(regions: &[PreparedRegion]) -> Result<Vec<(f64, f64, f64, f64)>, GeometryError> {
     regions
         .iter()
-        .map(|region| {
-            let envelope = region.geometry.envelope().map_err(internal)?;
-            // A polygon envelope is walked through its exterior ring (a
-            // LineString, whose coordinate sequence is directly readable); a
-            // degenerate envelope is a Point and is read as-is.
-            let coords =
-                if envelope.geometry_type().map_err(internal)? == geos::GeometryTypes::Polygon {
-                    use geos::Geom as _;
-                    envelope
-                        .get_exterior_ring()
-                        .map_err(internal)?
-                        .get_coord_seq()
-                        .map_err(internal)?
-                } else {
-                    envelope.get_coord_seq().map_err(internal)?
-                };
-            let n = coords.size().map_err(internal)?;
-            let (mut min_lon, mut min_lat, mut max_lon, mut max_lat) =
-                (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-            for index in 0..n {
-                let x = coords.get_x(index).map_err(internal)?;
-                let y = coords.get_y(index).map_err(internal)?;
-                min_lon = min_lon.min(x);
-                max_lon = max_lon.max(x);
-                min_lat = min_lat.min(y);
-                max_lat = max_lat.max(y);
-            }
-            Ok((min_lon, min_lat, max_lon, max_lat))
-        })
+        .map(|region| geometry_envelope(&region.geometry))
         .collect()
 }
 
