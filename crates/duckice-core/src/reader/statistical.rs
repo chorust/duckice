@@ -201,6 +201,13 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                 let (samples, decode_us) = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let _reservation = reservation;
+                    exec_blocking.check_active()?;
+                    if cancel.is_cancelled() {
+                        return Err(SessionError::Transport(
+                            "HTTPS request cancelled".into(),
+                        )
+                        .into());
+                    }
                     let mut decoder = DecoderGuard::acquire(pool)?;
                     let started = Instant::now();
                     let samples = decoder.as_mut().decode_slice(
@@ -293,6 +300,13 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
                                 let mut decoder = decoder;
+                                exec_blocking.check_active()?;
+                                if cancel.is_cancelled() {
+                                    return Err(SessionError::Transport(
+                                        "HTTPS request cancelled".into(),
+                                    )
+                                    .into());
+                                }
                                 let started = Instant::now();
                                 decoder.as_mut().feed(
                                     &mut state,
@@ -501,6 +515,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
 
         let fetcher = self.run_statistical_ring(
             budget.clone(),
+            overhead,
             lead_result_bytes,
             execution,
             cancel_token,
@@ -563,9 +578,11 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_statistical_ring(
         &self,
         budget: Arc<BudgetTracker>,
+        overhead: u64,
         lead_result_bytes: u64,
         execution: &Execution,
         external_cancel: Option<&CancellationToken>,
@@ -625,6 +642,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                 )));
             }
 
+            let mut wait_bytes = 0u64;
             while next_task < task_count && tasks.len() < MAX_STAT_FETCH_CONCURRENCY {
                 let lead_pos = next_task / variable_count;
                 let var_idx = next_task % variable_count;
@@ -632,11 +650,28 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                     self.variables[var_idx].layer_sources[lead_pos],
                     LayerSource::Missing
                 );
+                let (use_split, task_bytes) = if is_missing {
+                    (false, 0)
+                } else {
+                    self.task_reserved_bytes(var_idx, lead_pos, task_count == 1)
+                };
+                if overhead
+                    .saturating_add(lead_result_bytes)
+                    .saturating_add(task_bytes)
+                    > MAX_DECODE_BUFFER_BYTES
+                {
+                    task_cancel.cancel();
+                    tasks.shutdown().await;
+                    return Err(ReaderError::Budget(
+                        "statistical layer exceeds 128 MiB decode buffer budget".into(),
+                    ));
+                }
 
                 // Ensure PendingLead + BudgetLease exist before spawning any variable
                 // for `lead_pos` so the head lead can never starve behind later leads.
                 if !pending.contains_key(&lead_pos) {
                     let Some(lead_lease) = budget.try_reserve(lead_result_bytes) else {
+                        wait_bytes = lead_result_bytes;
                         break;
                     };
                     let result = match self.build_window(&self.leads[lead_pos..lead_pos + 1]) {
@@ -678,9 +713,8 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                     continue;
                 }
 
-                let (use_split, task_bytes) =
-                    self.task_reserved_bytes(var_idx, lead_pos, task_count == 1);
                 let Some(task_lease) = budget.try_reserve(task_bytes) else {
+                    wait_bytes = task_bytes;
                     break;
                 };
                 next_task += 1;
@@ -697,17 +731,32 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             }
 
             if tasks.is_empty() && next_task < task_count {
+                if wait_bytes == 0 || overhead.saturating_add(wait_bytes) > MAX_DECODE_BUFFER_BYTES
+                {
+                    task_cancel.cancel();
+                    tasks.shutdown().await;
+                    return Err(ReaderError::Budget(
+                        "statistical layer pipeline exceeded decode budget".into(),
+                    ));
+                }
                 // Waiting for DuckDB to release one or more BudgetLeases via
                 // duckice_release_batch (notified asynchronously on Drop).
                 let notified = budget.notified();
                 tokio::pin!(notified);
-                // Re-check after registering the waiter to avoid lost wakeups.
-                if let Some(lead_lease) = budget.try_reserve(lead_result_bytes) {
-                    drop(lead_lease);
+                // Re-check exact `wait_bytes` (not `lead_result_bytes`) after
+                // registering the waiter to prevent spin-loops and lost wakeups.
+                if let Some(probe) = budget.try_reserve(wait_bytes) {
+                    drop(probe);
                     continue;
                 }
+                let deadline = tokio::time::Instant::from_std(execution.deadline());
                 tokio::select! {
                     biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        task_cancel.cancel();
+                        tasks.shutdown().await;
+                        return Err(crate::runtime::RuntimeError::DeadlineExceeded.into());
+                    }
                     _ = stream_cancel.cancelled() => {
                         task_cancel.cancel();
                         tasks.shutdown().await;
@@ -1234,6 +1283,68 @@ mod tests {
         gate.notify_waiters();
         drop(execution);
         assert_eq!(runtime.activity_counts(), (0, 0, 0));
+        std::thread::spawn(move || runtime.shutdown())
+            .join()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unschedulable_task_fails_with_budget_and_wait_bytes_do_not_spin() {
+        let memory = Arc::new(AsyncMemoryStore::new());
+        let mut reader = build_48_lead_reader(Arc::clone(&memory), &memory).await;
+        // Case A: task_bytes > MAX_DECODE_BUFFER_BYTES fails immediately with Budget.
+        reader.variables[0].layer_sources[0] = LayerSource::StoreFallback {
+            key: StoreKey::new("wind/c/0/0/0/0/0").unwrap(),
+            length: MAX_DECODE_BUFFER_BYTES,
+        };
+        let runtime = crate::runtime::DatabaseRuntime::new().unwrap();
+        let execution = runtime.begin_execution().unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            reader.read_windows::<ReaderError, _, _>(&execution, None, |_w, _l| async { Ok(()) }),
+        )
+        .await
+        .expect("oversized task must not deadlock");
+        assert!(matches!(err, Err(ReaderError::Budget(_))), "got {err:?}");
+
+        // Case B: task_bytes (3.5 MiB) > lead_result_bytes (< 1 KiB) with only
+        // 1 MiB free must park cleanly until the held lease drops, then finish
+        // without spinning or deadlocking.
+        let reader = build_48_lead_reader(Arc::clone(&memory), &memory).await;
+        let budget = BudgetTracker::new(MAX_DECODE_BUFFER_BYTES);
+        let overhead = 4096u64;
+        let _base = budget.try_reserve(overhead).unwrap();
+        let held = budget
+            .try_reserve(MAX_DECODE_BUFFER_BYTES - overhead - 1024 * 1024)
+            .unwrap();
+        let stream_cancel = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ring = reader.run_statistical_ring(
+            Arc::clone(&budget),
+            overhead,
+            512,
+            &execution,
+            None,
+            &stream_cancel,
+            tx,
+        );
+        let releaser = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            drop(held);
+        };
+        let (ring_res, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(ring, releaser)
+        })
+        .await
+        .expect("ring must resume when lease releases without spinning");
+        assert!(ring_res.is_ok(), "got {ring_res:?}");
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, 48);
+        drop(execution);
         std::thread::spawn(move || runtime.shutdown())
             .join()
             .unwrap()
