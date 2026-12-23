@@ -453,37 +453,56 @@ where
         if query.variables.is_empty() {
             return Err(LayoutError::new("", "at least one variable is required").into());
         }
-        let init = crate::array::open_coordinate(Arc::clone(&store), "init_time").await?;
-        let lead = crate::array::open_coordinate(Arc::clone(&store), "lead_time").await?;
         let (lat_name, lon_name) = spatial_names(query.statistic);
-        let mut coordinates = Vec::with_capacity(5);
-        coordinates.push(init.shape);
-        let statistic_index = if let Some(requested) = query.statistic {
-            let (shape, index) = crate::statistic::select(Arc::clone(&store), requested).await?;
-            coordinates.push(shape);
-            Some(index)
-        } else {
-            None
+        let init_fut = async {
+            crate::array::open_coordinate(Arc::clone(&store), "init_time")
+                .await
+                .map_err(ReaderError::from)
         };
-        let (lat_shape, lon_shape, lat_values, lon_values) = match predecoded_axes {
-            Some(axes) => (
-                crate::array::ArrayShape {
-                    shape: vec![axes.latitude.len() as u64],
-                    dimension_names: vec![lat_name.to_owned()],
-                },
-                crate::array::ArrayShape {
-                    shape: vec![axes.longitude.len() as u64],
-                    dimension_names: vec![lon_name.to_owned()],
-                },
-                axes.latitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
-                axes.longitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
-            ),
-            None => {
-                let [(lat_shape, lat_values), (lon_shape, lon_values)] =
-                    read_spatial_axes(&store, query.statistic).await?;
-                (lat_shape, lon_shape, lat_values, lon_values)
+        let lead_fut = async {
+            crate::array::open_coordinate(Arc::clone(&store), "lead_time")
+                .await
+                .map_err(ReaderError::from)
+        };
+        let stat_fut = async {
+            match query.statistic {
+                Some(requested) => {
+                    crate::statistic::select(Arc::clone(&store), requested)
+                        .await
+                        .map(Some)
+                }
+                None => Ok(None),
             }
         };
+        let spatial_fut = async {
+            match predecoded_axes {
+                Some(axes) => Ok((
+                    crate::array::ArrayShape {
+                        shape: vec![axes.latitude.len() as u64],
+                        dimension_names: vec![lat_name.to_owned()],
+                    },
+                    crate::array::ArrayShape {
+                        shape: vec![axes.longitude.len() as u64],
+                        dimension_names: vec![lon_name.to_owned()],
+                    },
+                    axes.latitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
+                    axes.longitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
+                )),
+                None => {
+                    let [(lat_shape, lat_values), (lon_shape, lon_values)] =
+                        read_spatial_axes(&store, query.statistic).await?;
+                    Ok((lat_shape, lon_shape, lat_values, lon_values))
+                }
+            }
+        };
+        let (init, lead, statistic_sel, (lat_shape, lon_shape, lat_values, lon_values)) =
+            tokio::try_join!(init_fut, lead_fut, stat_fut, spatial_fut)?;
+        let mut coordinates = Vec::with_capacity(5);
+        coordinates.push(init.shape);
+        let statistic_index = statistic_sel.map(|(shape, index)| {
+            coordinates.push(shape);
+            index
+        });
         let latitude = ValidatedAxis::new(&lat_values, Axis::Latitude)?;
         let longitude = if statistic_index.is_some() {
             ValidatedAxis::from_x(&lon_values)?
@@ -499,16 +518,41 @@ where
             .checked_sub(data_array_bytes)
             .and_then(|bytes| bytes.checked_sub(variable_plan_bytes))
             .ok_or(BlockError::Budget)?;
-        // Validate every variable against the shared coordinates before taking
-        // an empty-selection shortcut or reading any variable data blocks.
-        let mut data_arrays = Vec::with_capacity(variable_count);
-        for var_name in query.variables {
-            let data = crate::array::open_data(Arc::clone(&store), var_name, &coordinates).await?;
-            data_arrays.push(data);
-        }
+        // Validate every variable against the shared coordinates concurrently
+        // with reading init_time and lead_time chunks (no variable chunk reads
+        // occur until all metadata checks pass).
+        let open_vars_fut = async {
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, var_name) in query.variables.iter().enumerate() {
+                let store = Arc::clone(&store);
+                let name = var_name.clone();
+                let coords = coordinates.clone();
+                set.spawn(async move {
+                    let data = crate::array::open_data(store, &name, &coords).await?;
+                    Ok::<_, ReaderError>((idx, data))
+                });
+            }
+            let mut slots: Vec<Option<DataArray<S>>> =
+                (0..variable_count).map(|_| None).collect();
+            while let Some(joined) = set.join_next().await {
+                let (idx, data) = joined.map_err(|e| {
+                    ReaderError::Session(SessionError::Transport(redact(&format!(
+                        "opening variable metadata failed: {e}"
+                    ))))
+                })??;
+                slots[idx] = Some(data);
+            }
+            Ok::<_, ReaderError>(
+                slots
+                    .into_iter()
+                    .map(|item| item.expect("every variable slot populated"))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (data_arrays, init_values, lead_values) =
+            tokio::try_join!(open_vars_fut, read_i64(&init.array), read_f64(&lead.array))?;
 
-        let init_match = select_init_time(&read_i64(&init.array).await?, query.init_micros)?;
-        let lead_values = read_f64(&lead.array).await?;
+        let init_match = select_init_time(&init_values, query.init_micros)?;
         let matched_leads =
             matching_lead_times(&lead_values, query.min_lead_sec, query.max_lead_sec)?;
         let lead_count = matched_leads
@@ -1214,10 +1258,11 @@ async fn read_spatial_axes<S: AsyncReadableStorageTraits + 'static>(
     statistic: Option<&str>,
 ) -> Result<[(ArrayShape, Vec<f64>); 2], ReaderError> {
     let (lat_name, lon_name) = spatial_names(statistic);
-    let latitude = crate::array::open_coordinate(Arc::clone(store), lat_name).await?;
-    let longitude = crate::array::open_coordinate(Arc::clone(store), lon_name).await?;
-    let lats = read_f64(&latitude.array).await?;
-    let mut lons = read_f64(&longitude.array).await?;
+    let (latitude, longitude) = tokio::try_join!(
+        crate::array::open_coordinate(Arc::clone(store), lat_name),
+        crate::array::open_coordinate(Arc::clone(store), lon_name),
+    )?;
+    let (lats, mut lons) = tokio::try_join!(read_f64(&latitude.array), read_f64(&longitude.array))?;
     if statistic.is_some() {
         for x in &mut lons {
             if !(0.0..360.0).contains(x) {

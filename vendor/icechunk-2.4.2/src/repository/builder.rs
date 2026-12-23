@@ -23,7 +23,7 @@ use crate::{
         snapshot::{Snapshot, SnapshotInfo},
     },
     private,
-    refs::{self, Ref},
+    refs::{self, Ref, RefError, RefErrorKind},
     storage::{self, Attribution, AttributionLabels, StorageContext},
 };
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
@@ -472,11 +472,9 @@ async fn open(
     };
     let attribution = attribution.unwrap_or_default();
 
-    // Launch spec version detection and an optimistic config.yaml fetch concurrently.
-    // For IC1 repos this avoids a sequential round-trip; for V2+ repos the config.yaml
-    // result is ignored (config lives in the repo info object instead).
-    // Note: for V2+ repos, fetch_spec_version already fetches the RepoInfo
-    // internally, so we reuse it to avoid a redundant round-trip.
+    // Probe Icechunk v2's `repo` object first so V2+ opens take a single GET
+    // without wasted 404 probes to `refs/branch.main/ref.json` and `config.yaml`.
+    // Fall back to the V1 probes only when `repo` does not exist.
     let temp_am = AssetManager::new_no_cache(
         Arc::clone(&storage),
         settings.clone(),
@@ -486,36 +484,58 @@ async fn open(
     )
     .with_attribution(attribution.clone());
 
-    let storage_c = Arc::clone(&storage);
-    let settings_c = settings.clone();
-    let fetch_version = crate::rt::spawn(Repository::fetch_spec_version_labelled(
-        storage_c,
-        Some(settings_c),
-        attribution.clone(),
-    ));
-    let fetch_config_yaml = temp_am.fetch_config();
-
-    // Use join! (not try_join!) so that a config.yaml error doesn't fail the
-    // open for V2+ repos that never had a config.yaml file.
-    let (spec_version_result, config_yaml_result) =
-        join!(fetch_version, fetch_config_yaml);
-
-    let detected = match spec_version_result.capture()?? {
-        Some(v) => Ok(v),
-        None => Err(RepositoryError::capture(RepositoryErrorKind::RepositoryDoesntExist)),
-    }?;
+    let (detected, config_yaml_result) = match temp_am.fetch_repo_info().await {
+        Ok((repo_info, _)) => {
+            let version = repo_info.spec_version().inject()?;
+            (DetectedSpecVersion::V2Plus { version, repo_info }, None)
+        }
+        Err(RepositoryError {
+            kind: RepositoryErrorKind::RepositoryDoesntExist,
+            ..
+        }) => {
+            let storage_c = Arc::clone(&storage);
+            let settings_c = settings.clone();
+            let labels_c = AttributionLabels::from(&attribution);
+            let fetch_v1 = crate::rt::spawn(async move {
+                match refs::fetch_branch_tip_v1(
+                    storage_c.as_ref(),
+                    &StorageContext::without_node(&settings_c, &labels_c),
+                    Ref::DEFAULT_BRANCH,
+                )
+                .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(RefError { kind: RefErrorKind::RefNotFound(_), .. }) => Ok(false),
+                    Err(err) => Err(err),
+                }
+            });
+            let fetch_config_yaml = temp_am.fetch_config();
+            let (is_v1_result, config_yaml_result) =
+                join!(fetch_v1, fetch_config_yaml);
+            let detected = if is_v1_result.capture()?.inject()? {
+                DetectedSpecVersion::V1
+            } else {
+                return Err(RepositoryError::capture(
+                    RepositoryErrorKind::RepositoryDoesntExist,
+                ));
+            };
+            (detected, Some(config_yaml_result))
+        }
+        Err(err) => return Err(err),
+    };
     let spec_version = detected.spec_version();
     trace!(%spec_version, "Repository version found");
 
-    let (persisted_config, config_version) = match detected {
+    let (persisted_config, config_version, initial_repo_info) = match detected {
         DetectedSpecVersion::V2Plus { repo_info, .. } => {
-            (repo_info.config().inject()?, storage::VersionInfo::for_creation())
+            let config = repo_info.config().inject()?;
+            (config, storage::VersionInfo::for_creation(), Some(repo_info))
         }
         DetectedSpecVersion::V1 => {
             // V1 repos: use the config.yaml result we already fetched
-            match config_yaml_result? {
-                Some((c, v)) => (Some(c), v),
-                None => (None, storage::VersionInfo::for_creation()),
+            match config_yaml_result.expect("V1 fallback always fetches config.yaml")? {
+                Some((c, v)) => (Some(c), v, None),
+                None => (None, storage::VersionInfo::for_creation(), None),
             }
         }
     };
@@ -556,7 +576,7 @@ async fn open(
         .with_attribution(attribution),
     );
 
-    Repository::new(
+    let repository = Repository::new(
         spec_version,
         final_config,
         config_version,
@@ -564,7 +584,14 @@ async fn open(
         storage_settings,
         asset_manager,
         authorize_virtual_chunk_access,
-    )
+    )?;
+    if let Some(repo_info) = initial_repo_info {
+        *repository
+            .initial_repo_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(repo_info);
+    }
+    Ok(repository)
 }
 
 #[cfg(test)]

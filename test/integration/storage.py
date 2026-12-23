@@ -227,9 +227,9 @@ def main() -> int:
         conn.execute(f"PREPARE main_snapshot AS {main_snapshot_sql}")
         server.reset_logs()
         repo_path = "/objects/repo"
-        # Repository open reads repo metadata once. Hold the reply to the
-        # first branch resolution after the server has captured its old body.
-        server.hold_next_request(repo_path).release()
+        # Repository open fetches repo metadata exactly once (no V1 404 probes
+        # and no duplicate repo GET). Hold the reply after the server captured
+        # the old body, then advance `main` to verify snapshot pinning.
         branch_barrier = server.hold_next_request(repo_path)
         branch_result: dict[str, object] = {}
         def branch_query() -> None:
@@ -245,6 +245,10 @@ def main() -> int:
         branch_barrier.release()
         branch_worker.join(timeout=10.0)
         check("branch resolution read repo metadata before main moved", branch_entered, str([(log.path, log.range_header) for log in server.logs]))
+        check("v2 repository open issues exactly one repo GET and zero 404 probes",
+              sum(1 for log in server.logs if log.path == repo_path) == 1
+              and not any(log.status == 404 for log in server.logs),
+              str([(log.path, log.status) for log in server.logs]))
         check("branch movement preserves the ID and value of the resolved snapshot", not branch_worker.is_alive() and branch_result.get("rows") == [(manifest["snapshot_ids"]["first"], 255.0)], str(branch_result))
         moved_main = conn.execute("EXECUTE main_snapshot").fetchall()
         check("a later read observes the snapshot now referenced by main", moved_main == [(manifest["snapshot_ids"]["second"], 1255.0)], str(moved_main))

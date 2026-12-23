@@ -143,6 +143,14 @@ impl TransportRuntime {
                 return Err(TransportError::InvalidTrustedCa);
             }
         }
+        let meta_client =
+            build_reqwest_client(config.test_mode, config.trusted_ca_pem.as_deref(), false, 16)?;
+        let wn3_data_client = build_reqwest_client(
+            config.test_mode,
+            config.trusted_ca_pem.as_deref(),
+            true,
+            MAX_IN_FLIGHT_REQUESTS,
+        )?;
         let id = allocate_id();
         let inner = Arc::new(RuntimeState {
             id,
@@ -151,6 +159,8 @@ impl TransportRuntime {
             request_timeout: config.request_timeout,
             execution_timeout: config.execution_timeout,
             trusted_ca_pem: config.trusted_ca_pem.map(Arc::new),
+            meta_client,
+            wn3_data_client,
         });
         registry_lock().runtimes.insert(id, Arc::downgrade(&inner));
         Ok(Self { inner })
@@ -274,6 +284,7 @@ pub(crate) fn configure_wn3_chunks(
         url: WN3_CHUNK_PREFIX.trim_end_matches('/').to_owned(),
         runtime_id: execution.inner.runtime.id,
         execution_id: execution.inner.id,
+        wn3_pool: true,
     };
     let store = backend
         .mk_object_store(&Settings::default(), Role::Read)
@@ -467,6 +478,7 @@ pub async fn https_get(url: &str, execution: &ExecutionContext) -> Result<Vec<u8
     let connector = InstrumentedConnector {
         runtime: Arc::clone(&execution.inner.runtime),
         execution: Arc::clone(&execution.inner),
+        wn3_pool: false,
     };
     let client = connector
         .connect(&ClientOptions::default())
@@ -505,6 +517,8 @@ struct InstrumentedHttpsBackend {
     url: String,
     runtime_id: u64,
     execution_id: u64,
+    #[serde(default)]
+    wn3_pool: bool,
 }
 
 impl fmt::Debug for InstrumentedHttpsBackend {
@@ -538,7 +552,11 @@ impl ObjectStoreBackend for InstrumentedHttpsBackend {
             .ok_or_else(|| storage_error("HTTPS transport execution is unavailable"))?;
         validate_https_url(&self.url)
             .map_err(|_| storage_error("Icechunk storage URL must use HTTPS"))?;
-        let connector = InstrumentedConnector { runtime, execution };
+        let connector = InstrumentedConnector {
+            runtime,
+            execution,
+            wn3_pool: self.wn3_pool,
+        };
         let retry_timeout = connector.execution.execution_timeout;
         let store = HttpBuilder::new()
             .with_url(&self.url)
@@ -595,7 +613,14 @@ struct RuntimeState {
     test_mode: bool,
     request_timeout: Duration,
     execution_timeout: Duration,
+    #[allow(dead_code)]
     trusted_ca_pem: Option<Arc<Vec<u8>>>,
+    /// Shared pool for repository metadata, R2/S3, STAC, and GFS reads (default H2;
+    /// never enables `http2_adaptive_window` to avoid Cloudflare TLS resets).
+    meta_client: reqwest::Client,
+    /// Shared pool for WN3 chunk transfers: HTTP/1.1 keep-alive with 8 idle
+    /// connections avoids single-socket H2 cwnd throttling over high-RTT links.
+    wn3_data_client: reqwest::Client,
 }
 
 #[derive(Debug)]
@@ -708,40 +733,54 @@ fn object_store_retry_config(
     }
 }
 
+fn build_reqwest_client(
+    test_mode: bool,
+    trusted_ca_pem: Option<&[u8]>,
+    http1_only: bool,
+    pool_max_idle_per_host: usize,
+) -> Result<reqwest::Client, TransportError> {
+    let mut builder = reqwest::Client::builder()
+        // Reqwest's default retries protocol NACKs below HttpService.call,
+        // where they cannot be separately admitted or sequenced.
+        .retry(reqwest::retry::never())
+        // Keep the service boundary authoritative for every HTTP request.
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(pool_max_idle_per_host);
+    if http1_only {
+        builder = builder.http1_only();
+    }
+    if test_mode {
+        builder = builder.no_proxy();
+    }
+    if let Some(pem) = trusted_ca_pem {
+        let certs =
+            reqwest::Certificate::from_pem_bundle(pem).map_err(|_| TransportError::InvalidTrustedCa)?;
+        builder = if test_mode {
+            builder.tls_certs_only(certs)
+        } else {
+            builder.tls_certs_merge(certs)
+        };
+    }
+    builder.build().map_err(|_| TransportError::RequestFailed)
+}
+
 #[derive(Debug)]
 struct InstrumentedConnector {
     runtime: Arc<RuntimeState>,
     execution: Arc<ExecutionState>,
+    wn3_pool: bool,
 }
 
 impl HttpConnector for InstrumentedConnector {
     fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let mut builder = reqwest::Client::builder()
-            // Reqwest's default retries protocol NACKs below HttpService.call,
-            // where they cannot be separately admitted or sequenced.
-            .retry(reqwest::retry::never())
-            // Keep the service boundary authoritative for every HTTP request.
-            .redirect(reqwest::redirect::Policy::none());
-        if self.runtime.test_mode {
-            builder = builder.no_proxy();
-        }
-        if let Some(pem) = &self.runtime.trusted_ca_pem {
-            let certs = reqwest::Certificate::from_pem_bundle(pem.as_slice()).map_err(|_| {
-                object_store::Error::Generic {
-                    store: "DuckIce HTTPS transport",
-                    source: Box::new(io::Error::other("invalid trusted CA bundle")),
-                }
-            })?;
-            builder = if self.runtime.test_mode {
-                builder.tls_certs_only(certs)
-            } else {
-                builder.tls_certs_merge(certs)
-            };
-        }
-        let client = builder.build().map_err(|_| object_store::Error::Generic {
-            store: "DuckIce HTTPS transport",
-            source: Box::new(io::Error::other("unable to initialize HTTPS client")),
-        })?;
+        // Clone the shared Arc-backed reqwest::Client so TCP/TLS/H2 connections
+        // are reused across queries and within STAC catalog discovery while
+        // keeping per-execution cancellation, timeout, and semaphore gating.
+        let client = if self.wn3_pool {
+            self.runtime.wn3_data_client.clone()
+        } else {
+            self.runtime.meta_client.clone()
+        };
         let inner = HttpClient::new(ReqwestHttpService { client });
         Ok(HttpClient::new(InstrumentedService {
             inner,
@@ -1200,6 +1239,7 @@ mod tests {
             url: format!("https://{address}/chunks"),
             runtime_id: runtime.inner.id,
             execution_id: execution.inner.id,
+            wn3_pool: true,
         };
         let container = VirtualChunkContainer::new(
             WN3_CHUNK_PREFIX.into(),
@@ -1329,6 +1369,7 @@ mod tests {
             url: format!("https://{address}/chunks"),
             runtime_id: runtime.inner.id,
             execution_id: execution.inner.id,
+            wn3_pool: true,
         };
         let container = VirtualChunkContainer::new(
             WN3_CHUNK_PREFIX.into(),
@@ -1411,6 +1452,7 @@ mod tests {
             url: "https://example.test/repository".to_owned(),
             runtime_id: runtime.inner.id,
             execution_id: execution.inner.id,
+            wn3_pool: false,
         }
         .default_settings();
         assert_eq!(settings.retries().max_tries(), NonZeroU16::MIN);
@@ -1491,6 +1533,183 @@ mod tests {
         let error = response.into_body().bytes().await.unwrap_err();
         assert!(error.to_string().contains("timed out"));
         assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_client_pools_reuse_tcp_tls_across_executions() {
+        let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accepts);
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            for _ in 0..2 {
+                let mut buf = Vec::new();
+                loop {
+                    let mut byte = [0_u8; 1];
+                    if stream.read(&mut byte).await.unwrap() == 0 {
+                        return;
+                    }
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let runtime =
+            TransportRuntime::new(TransportConfig::for_tests(LOCAL_CA.as_bytes().to_vec()))
+                .unwrap();
+        let exec1 = runtime.start_execution().unwrap();
+        let exec2 = runtime.start_execution().unwrap();
+        let url = format!("https://{address}/ok");
+        assert_eq!(https_get(&url, &exec1).await.unwrap(), b"ok");
+        assert_eq!(https_get(&url, &exec2).await.unwrap(), b"ok");
+        server.await.unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn wn3_pool_reuses_keep_alive_connections_across_executions() {
+        let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accepts);
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            for _ in 0..2 {
+                let mut buf = Vec::new();
+                loop {
+                    let mut byte = [0_u8; 1];
+                    if stream.read(&mut byte).await.unwrap() == 0 {
+                        return;
+                    }
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let runtime =
+            TransportRuntime::new(TransportConfig::for_tests(LOCAL_CA.as_bytes().to_vec()))
+                .unwrap();
+        let exec1 = runtime.start_execution().unwrap();
+        let exec2 = runtime.start_execution().unwrap();
+        let url = format!("https://{address}/chunk");
+        for exec in [&exec1, &exec2] {
+            let connector = InstrumentedConnector {
+                runtime: Arc::clone(&runtime.inner),
+                execution: Arc::clone(&exec.inner),
+                wn3_pool: true,
+            };
+            let client = connector.connect(&ClientOptions::default()).unwrap();
+            let req = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(url.as_str())
+                .body(object_store::client::HttpRequestBody::empty())
+                .unwrap();
+            let resp = client.execute(req).await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(resp.into_body().bytes().await.unwrap().as_ref(), b"ok");
+        }
+        server.await.unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn v2_repository_open_issues_one_repo_get_and_zero_404_probes() {
+        let inner = icechunk::new_in_memory_storage().await.unwrap();
+        let created = icechunk::Repository::create(Arc::clone(&inner))
+            .execute()
+            .await
+            .unwrap();
+        let _snap = created
+            .writable_session("main")
+            .await
+            .unwrap()
+            .commit("init")
+            .allow_empty(true)
+            .execute()
+            .await
+            .unwrap();
+
+        let metering = Arc::new(icechunk::storage::metering::MeteringStorage::new(
+            inner as Arc<dyn icechunk::storage::Storage + Send + Sync>,
+        ));
+        let opened = icechunk::Repository::open(
+            Arc::clone(&metering) as Arc<dyn icechunk::storage::Storage + Send + Sync>
+        )
+        .config(icechunk::RepositoryConfig {
+            manifest: Some(icechunk::config::ManifestConfig {
+                preload: Some(icechunk::config::ManifestPreloadConfig {
+                    max_total_refs: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .unwrap();
+        let total_requests = || -> u64 {
+            metering.snapshot().per_op.values().map(|s| s.requests).sum()
+        };
+        assert_eq!(total_requests(), 1);
+        let _ro = opened
+            .readonly_session(&icechunk::repository::VersionInfo::BranchTipRef(
+                "main".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(total_requests(), 1);
+        // Subsequent readonly_session calls re-fetch repo metadata so branch advances are seen.
+        let _ro2 = opened
+            .readonly_session(&icechunk::repository::VersionInfo::BranchTipRef(
+                "main".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(total_requests(), 2);
     }
 
     #[tokio::test]

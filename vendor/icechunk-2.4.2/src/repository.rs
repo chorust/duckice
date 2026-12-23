@@ -206,6 +206,11 @@ pub struct Repository {
     virtual_resolver: Arc<VirtualChunkResolver>,
     authorized_virtual_containers: HashMap<String, Option<Credentials>>,
     default_commit_metadata: SnapshotProperties,
+    /// RepoInfo already fetched during `Repository::open` for V2+ repositories,
+    /// consumed once by the first `readonly_session` call to avoid a duplicate
+    /// GET of the `repo` object.
+    #[serde(skip)]
+    initial_repo_info: std::sync::Mutex<Option<Arc<RepoInfo>>>,
 }
 
 impl Repository {
@@ -238,6 +243,7 @@ impl Repository {
             asset_manager,
             authorized_virtual_containers,
             default_commit_metadata: SnapshotProperties::default(),
+            initial_repo_info: std::sync::Mutex::new(None),
         })
     }
 
@@ -1761,7 +1767,12 @@ impl Repository {
         &self,
         version: &VersionInfo,
     ) -> RepositoryResult<Session> {
-        self.readonly_session_using(version, None).await
+        let initial = self
+            .initial_repo_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.readonly_session_using(version, initial.as_deref()).await
     }
 
     async fn readonly_session_using(
