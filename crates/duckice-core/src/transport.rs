@@ -437,8 +437,14 @@ async fn open_wn3_range_at(
             .and_then(|v| v.to_str().ok())
             .ok_or(TransportError::RequestFailed)?;
         let expected_prefix = format!("bytes {}-{}/", range.start, range.end - 1);
-        if !content_range.starts_with(&expected_prefix) {
+        let Some(total_str) = content_range.strip_prefix(&expected_prefix) else {
             return Err(TransportError::RequestFailed);
+        };
+        if total_str != "*" {
+            let total: u64 = total_str.parse().map_err(|_| TransportError::RequestFailed)?;
+            if total < range.end {
+                return Err(TransportError::RequestFailed);
+            }
         }
     } else if range.start != 0 {
         return Err(TransportError::RequestFailed);
@@ -535,7 +541,16 @@ fn parse_http_date_epoch_secs(raw: &str) -> Option<u32> {
     if hms.next().is_some() || parts.next()? != "GMT" || parts.next().is_some() {
         return None;
     }
-    if !(1..=31).contains(&day) || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
         return None;
     }
     // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).

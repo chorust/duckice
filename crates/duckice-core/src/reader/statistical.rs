@@ -1,5 +1,6 @@
 //! Planning and execution for WN3's global statistical layers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -12,11 +13,80 @@ use super::{
     PlannedVariable, PointSlot, ReadStats, ReaderError, MAX_DECODE_BUFFER_BYTES,
 };
 use crate::session::{redact, SessionError};
-use crate::statistic::{LayerSource, ReusableZstdDecoder};
+use crate::statistic::{LayerSource, ReusableZstdDecoder, LARGE_WINDOW_EXTRA_BYTES};
 
 const MAX_STAT_FETCH_CONCURRENCY: usize = 8;
 const MAX_WINDOW_LEADS: usize = 24;
 const TARGET_WINDOW_RESULT_BYTES: u64 = 16 * 1024 * 1024;
+
+struct StreamBudget {
+    used: AtomicU64,
+    peak: AtomicU64,
+    ceiling: u64,
+}
+
+impl StreamBudget {
+    fn new(ceiling: u64) -> Self {
+        Self {
+            used: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            ceiling,
+        }
+    }
+
+    fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<BudgetReservation> {
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > self.ceiling {
+                return None;
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.peak.fetch_max(next, Ordering::AcqRel);
+                    return Some(BudgetReservation {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn peak(&self) -> u64 {
+        self.peak.load(Ordering::Acquire)
+    }
+}
+
+struct BudgetReservation {
+    budget: Arc<StreamBudget>,
+    bytes: u64,
+}
+
+impl BudgetReservation {
+    fn add(&mut self, extra: u64) -> Result<(), ReaderError> {
+        let Some(added) = self.budget.try_reserve(extra) else {
+            return Err(ReaderError::Budget(
+                "zstd window exceeds decode buffer budget".into(),
+            ));
+        };
+        self.bytes = self.bytes.saturating_add(added.bytes);
+        std::mem::forget(added);
+        Ok(())
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
 
 struct DecoderGuard {
     pool: Arc<Mutex<Vec<ReusableZstdDecoder>>>,
@@ -139,7 +209,6 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         struct DecodedLayer {
             var_idx: usize,
             local_lead_pos: usize,
-            reserved_bytes: u64,
             fetched_bytes: u64,
             fetch_us: u64,
             decode_us: u64,
@@ -152,12 +221,14 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         let mut next_task = 0;
         let decoder_pool = Arc::new(Mutex::new(Vec::<ReusableZstdDecoder>::new()));
         let mut tasks: JoinSet<Result<DecodedLayer, ReaderError>> = JoinSet::new();
-        let mut active_bytes = 0u64;
-        let mut peak_bytes = window_result_bytes;
+        let budget = Arc::new(StreamBudget::new(
+            MAX_DECODE_BUFFER_BYTES.saturating_sub(window_result_bytes),
+        ));
 
         while next_task < task_count || !tasks.is_empty() {
             execution.check_active()?;
             if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                tasks.shutdown().await;
                 return Err(ReaderError::Session(SessionError::Transport(
                     "HTTPS request cancelled".into(),
                 )));
@@ -219,17 +290,11 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                     }
                     LayerSource::Missing => unreachable!(),
                 };
-                let projected = window_result_bytes
-                    .saturating_add(active_bytes)
-                    .saturating_add(task_bytes);
-                if projected > MAX_DECODE_BUFFER_BYTES {
+                let Some(mut reservation) = budget.try_reserve(task_bytes) else {
                     break;
-                }
+                };
 
                 next_task += 1;
-                active_bytes = active_bytes.saturating_add(task_bytes);
-                peak_bytes = peak_bytes.max(projected);
-
                 let source = source.clone();
                 let (layer, _) = var.statistical_layer.expect("statistical layer");
                 let name = var.data.name.clone();
@@ -273,6 +338,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                 let exec_blocking = exec.clone();
                                 let (samples, decode_us) = tokio::task::spawn_blocking(move || {
                                     let _permit = permit;
+                                    let mut reservation = reservation;
                                     let mut decoder = DecoderGuard::acquire(pool)?;
                                     let started = Instant::now();
                                     let samples = decoder.as_mut().decode_slice(
@@ -287,6 +353,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                                 .as_ref()
                                                 .is_some_and(CancellationToken::is_cancelled)
                                         },
+                                        &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
                                     )?;
                                     Ok::<_, ReaderError>((
                                         samples,
@@ -302,7 +369,6 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                 Ok(DecodedLayer {
                                     var_idx,
                                     local_lead_pos,
-                                    reserved_bytes: task_bytes,
                                     fetched_bytes,
                                     fetch_us,
                                     decode_us,
@@ -354,6 +420,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                         &points,
                                         &exec,
                                         &is_cancelled,
+                                        &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
                                     )?;
                                     decode_us = decode_us
                                         .saturating_add(dec_started.elapsed().as_micros() as u64);
@@ -366,7 +433,6 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                 Ok(DecodedLayer {
                                     var_idx,
                                     local_lead_pos,
-                                    reserved_bytes: task_bytes,
                                     fetched_bytes,
                                     fetch_us,
                                     decode_us,
@@ -380,6 +446,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             let exec_blocking = exec.clone();
                             let (samples, decode_us) = tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
+                                let mut reservation = reservation;
                                 let mut decoder = DecoderGuard::acquire(pool)?;
                                 let started = Instant::now();
                                 let samples = decoder.as_mut().decode_slice(
@@ -394,6 +461,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                             .as_ref()
                                             .is_some_and(CancellationToken::is_cancelled)
                                     },
+                                    &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
                                 )?;
                                 Ok::<_, ReaderError>((
                                     samples,
@@ -409,7 +477,6 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             Ok(DecodedLayer {
                                 var_idx,
                                 local_lead_pos,
-                                reserved_bytes: task_bytes,
                                 fetched_bytes,
                                 fetch_us: 0,
                                 decode_us,
@@ -458,6 +525,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             let exec_blocking = exec.clone();
                             let (samples, decode_us) = tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
+                                let mut reservation = reservation;
                                 let mut decoder = DecoderGuard::acquire(pool)?;
                                 let started = Instant::now();
                                 let samples = decoder.as_mut().decode_slice(
@@ -472,6 +540,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                             .as_ref()
                                             .is_some_and(CancellationToken::is_cancelled)
                                     },
+                                    &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
                                 )?;
                                 Ok::<_, ReaderError>((
                                     samples,
@@ -487,7 +556,6 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             Ok(DecodedLayer {
                                 var_idx,
                                 local_lead_pos,
-                                reserved_bytes: task_bytes,
                                 fetched_bytes,
                                 fetch_us,
                                 decode_us,
@@ -525,6 +593,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             let exec_blocking = exec.clone();
                             let (samples, decode_us) = tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
+                                let mut reservation = reservation;
                                 let mut decoder = DecoderGuard::acquire(pool)?;
                                 let started = Instant::now();
                                 let samples = decoder.as_mut().decode_slice(
@@ -539,6 +608,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                             .as_ref()
                                             .is_some_and(CancellationToken::is_cancelled)
                                     },
+                                    &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
                                 )?;
                                 Ok::<_, ReaderError>((
                                     samples,
@@ -554,7 +624,6 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             Ok(DecodedLayer {
                                 var_idx,
                                 local_lead_pos,
-                                reserved_bytes: task_bytes,
                                 fetched_bytes,
                                 fetch_us,
                                 decode_us,
@@ -576,12 +645,20 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             }
 
             let joined = tasks.join_next().await.expect("tasks non-empty");
-            let decoded = joined.map_err(|e| {
-                ReaderError::Session(SessionError::Transport(redact(&format!(
-                    "statistical layer task failed: {e}"
-                ))))
-            })??;
-            active_bytes = active_bytes.saturating_sub(decoded.reserved_bytes);
+            let decoded = match joined
+                .map_err(|e| {
+                    ReaderError::Session(SessionError::Transport(redact(&format!(
+                        "statistical layer task failed: {e}"
+                    ))))
+                })
+                .and_then(|res| res)
+            {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    tasks.shutdown().await;
+                    return Err(err);
+                }
+            };
             stats.fetch_us = stats.fetch_us.saturating_add(decoded.fetch_us);
             stats.decode_us = stats.decode_us.saturating_add(decoded.decode_us);
             stats.fetched_bytes = stats.fetched_bytes.saturating_add(decoded.fetched_bytes);
@@ -598,7 +675,9 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             stats.decoded_chunks += 1;
             stats.decoded_elements += decoded.samples.len();
         }
-        stats.peak_buffer_bytes = stats.peak_buffer_bytes.max(peak_bytes);
+        stats.peak_buffer_bytes = stats
+            .peak_buffer_bytes
+            .max(window_result_bytes.saturating_add(budget.peak()));
 
         Ok(result)
     }

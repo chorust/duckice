@@ -127,7 +127,10 @@ pub(crate) async fn open_layer<S: AsyncReadableStorageTraits + 'static>(
     Ok((array, layer))
 }
 
-const WINDOW_LOG: u32 = 23;
+const DEFAULT_WINDOW_LOG: u32 = 21; // 2 MiB matches STREAM_BUFFER_BYTES (3.5 MiB)
+const WINDOW_LOG: u32 = 23; // 8 MiB hard cap once extra budget is reserved
+pub(crate) const LARGE_WINDOW_EXTRA_BYTES: u64 = 6 * 1024 * 1024;
+const SMALL_WINDOW_BYTES: u64 = 1 << DEFAULT_WINDOW_LOG;
 const BUFFER_BYTES: usize = 128 * 1024;
 /// Measured steady-state RAM per active streaming Zstd decoder (2.47 MiB
 /// libzstd C VmRSS + ~0.97 MiB Rust buffers/DCtx for WN3 2 MiB window frames).
@@ -254,7 +257,13 @@ pub(crate) async fn resolve_layers(
                     checksum: vref.checksum,
                 }
             }
-            Some(_) => LayerSource::Missing,
+            Some(other) => {
+                return Err(LayoutError::new(
+                    var_name,
+                    format!("unsupported statistical chunk payload: {:?}", std::mem::discriminant(&other)),
+                )
+                .into());
+            }
         };
         sources.push(source);
     }
@@ -274,7 +283,7 @@ pub(crate) struct ReusableZstdDecoder {
 impl ReusableZstdDecoder {
     pub(crate) fn new() -> Result<Self, ReaderError> {
         let mut dctx = DCtx::create();
-        dctx.set_parameter(DParameter::WindowLogMax(WINDOW_LOG))
+        dctx.set_parameter(DParameter::WindowLogMax(DEFAULT_WINDOW_LOG))
             .map_err(|code| {
                 SessionError::Transport(format!("zstd window limit error: {code}"))
             })?;
@@ -298,6 +307,13 @@ impl ReusableZstdDecoder {
                     "reading {name} layer failed: zstd reset error {code}"
                 )))
             })?;
+        self.dctx
+            .set_parameter(DParameter::WindowLogMax(DEFAULT_WINDOW_LOG))
+            .map_err(|code| {
+                SessionError::Transport(redact(&format!(
+                    "reading {name} layer failed: zstd window limit error {code}"
+                )))
+            })?;
         let expected_decoded_len = layer_bytes(shape)?;
         if let Some(len) = expected_encoded_len {
             if len > zstd::zstd_safe::compress_bound(expected_decoded_len) as u64 {
@@ -314,6 +330,9 @@ impl ReusableZstdDecoder {
             consumed_bytes: 0,
             next_point_idx: 0,
             frame_done: false,
+            header_buf: [0u8; 18],
+            header_len: 0,
+            header_checked: false,
             values: Vec::new(),
         })
     }
@@ -326,6 +345,7 @@ impl ReusableZstdDecoder {
         points: &[PointSlot],
         execution: &Execution,
         is_cancelled: &impl Fn() -> bool,
+        on_large_window: &mut impl FnMut() -> Result<(), ReaderError>,
     ) -> Result<(), ReaderError> {
         let failure = |message: String| {
             SessionError::Transport(redact(&format!("reading {name} layer failed: {message}")))
@@ -335,6 +355,26 @@ impl ReusableZstdDecoder {
         }
         if state.frame_done {
             return Err(failure("unexpected trailing layer data".into()).into());
+        }
+        if !state.header_checked {
+            let take = input.len().min(state.header_buf.len() - state.header_len);
+            state.header_buf[state.header_len..state.header_len + take]
+                .copy_from_slice(&input[..take]);
+            state.header_len += take;
+            if let Some(window_bytes) = parse_zstd_window_size(&state.header_buf[..state.header_len])
+            {
+                state.header_checked = true;
+                if window_bytes > SMALL_WINDOW_BYTES {
+                    on_large_window()?;
+                    self.dctx
+                        .set_parameter(DParameter::WindowLogMax(WINDOW_LOG))
+                        .map_err(|code| failure(format!("zstd window limit error {code}")))?;
+                }
+            } else if state.header_len == state.header_buf.len() {
+                // Unknown/non-standard header: keep DEFAULT_WINDOW_LOG (2 MiB)
+                // so DCtx rejects oversized windows if it parses at all.
+                state.header_checked = true;
+            }
         }
         if state.values.capacity() == 0 && !points.is_empty() {
             state.values.reserve(points.len());
@@ -452,11 +492,65 @@ impl ReusableZstdDecoder {
         points: &[PointSlot],
         execution: &Execution,
         is_cancelled: &impl Fn() -> bool,
+        on_large_window: &mut impl FnMut() -> Result<(), ReaderError>,
     ) -> Result<Vec<f32>, ReaderError> {
         let mut state = self.begin_layer(layer, name, shape, Some(encoded.len() as u64))?;
-        self.feed(&mut state, name, encoded, points, execution, is_cancelled)?;
+        self.feed(
+            &mut state,
+            name,
+            encoded,
+            points,
+            execution,
+            is_cancelled,
+            on_large_window,
+        )?;
         self.finish(state, name)
     }
+}
+
+/// Inspect an RFC 8878 Zstd frame header and return its declared window size.
+/// Returns `None` while more header bytes are needed or if magic does not match.
+fn parse_zstd_window_size(buf: &[u8]) -> Option<u64> {
+    if buf.len() < 5 {
+        return None;
+    }
+    let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    if magic != 0xFD2F_B528 {
+        return None;
+    }
+    let fhd = buf[4];
+    let single_segment = (fhd >> 5) & 1 != 0;
+    let fcs_flag = fhd >> 6;
+    let dict_id_flag = fhd & 3;
+    if !single_segment {
+        if buf.len() < 6 {
+            return None;
+        }
+        let wd = buf[5];
+        let exponent = (wd >> 3) as u32;
+        let mantissa = (wd & 7) as u64;
+        let base = 1u64.checked_shl(10 + exponent)?;
+        return Some(base.saturating_add((base / 8).saturating_mul(mantissa)));
+    }
+    let dict_id_size = if dict_id_flag == 3 { 4 } else { dict_id_flag as usize };
+    let fcs_size = match fcs_flag {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let fcs_start = 5 + dict_id_size;
+    if buf.len() < fcs_start + fcs_size {
+        return None;
+    }
+    let fcs = &buf[fcs_start..fcs_start + fcs_size];
+    let size = match fcs_size {
+        1 => fcs[0] as u64,
+        2 => u16::from_le_bytes(fcs.try_into().ok()?) as u64 + 256,
+        4 => u32::from_le_bytes(fcs.try_into().ok()?) as u64,
+        _ => u64::from_le_bytes(fcs.try_into().ok()?),
+    };
+    Some(size)
 }
 
 pub(crate) struct LayerStreamState {
@@ -469,6 +563,9 @@ pub(crate) struct LayerStreamState {
     consumed_bytes: u64,
     next_point_idx: usize,
     frame_done: bool,
+    header_buf: [u8; 18],
+    header_len: usize,
+    header_checked: bool,
     values: Vec<f32>,
 }
 
@@ -511,5 +608,75 @@ mod tests {
             open_layer(Arc::new(AsyncMemoryStore::new()), "wind").await,
             Err(ReaderError::Layout(_))
         ));
+    }
+
+    #[test]
+    fn large_zstd_window_gates_budget_and_trailing_chunk_is_rejected() {
+        // Stream-compress > 2 MiB with explicit windowLog=22 (4 MiB) and no
+        // content size so the frame emits a 4 MiB Window_Descriptor.
+        let payload = vec![0u8; 4 * 1024 * 1024];
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.window_log(22).unwrap();
+        encoder.include_contentsize(false).unwrap();
+        use std::io::Write;
+        encoder.write_all(&payload[..payload.len() / 2]).unwrap();
+        encoder.write_all(&payload[payload.len() / 2..]).unwrap();
+        let encoded = encoder.finish().unwrap();
+        let window = parse_zstd_window_size(&encoded).unwrap();
+        assert!(window > SMALL_WINDOW_BYTES, "window={window}");
+
+        let runtime = crate::runtime::DatabaseRuntime::new().unwrap();
+        let exec = runtime.begin_execution().unwrap();
+        let mut decoder = ReusableZstdDecoder::new().unwrap();
+        let shape = GridShape::new(1, 1, 1024, 1024);
+
+        let err = decoder.decode_slice(
+            Layer::default(),
+            "wind",
+            &encoded,
+            shape,
+            &[],
+            &exec,
+            &|| false,
+            &mut || Err(ReaderError::Budget("denied".into())),
+        );
+        assert!(matches!(err, Err(ReaderError::Budget(_))));
+
+        let mut granted = 0;
+        let mut state = decoder
+            .begin_layer(Layer::default(), "wind", shape, Some(encoded.len() as u64))
+            .unwrap();
+        decoder
+            .feed(
+                &mut state,
+                "wind",
+                &encoded,
+                &[],
+                &exec,
+                &|| false,
+                &mut || {
+                    granted += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(granted, 1);
+        assert!(decoder
+            .feed(
+                &mut state,
+                "wind",
+                &[0u8],
+                &[],
+                &exec,
+                &|| false,
+                &mut || Ok(()),
+            )
+            .is_err());
+        decoder.finish(state, "wind").unwrap();
+        drop(exec);
+        std::thread::spawn(move || runtime.shutdown())
+            .join()
+            .unwrap()
+            .unwrap();
     }
 }
