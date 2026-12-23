@@ -17,13 +17,32 @@ use tokio::task::JoinHandle as TokioJoinHandle;
 
 /// Maximum number of decode operations running for one database instance.
 pub const MAX_DECODE_TASKS: usize = 2;
-/// Maximum number of output batches retained by one execution.
+/// Maximum number of buffered output batches retained by one execution.
 pub const MAX_BUFFERED_BATCHES: usize = 2;
 /// Maximum lifetime of one execution, measured from `begin_execution`.
 pub const EXECUTION_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
-const RUNTIME_WORKER_THREADS: usize = 2;
-const MAX_BLOCKING_THREADS: usize = 2;
+/// Maximum concurrent streaming decode operations (WN3 statistical Zstd),
+/// decoupled from the GFS 4D `MAX_DECODE_TASKS = 2` limit.
+pub fn max_streaming_decode_tasks() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 8)
+}
+
+fn runtime_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+/// Reserve at least 4 blocking threads above the streaming decode cap so DNS,
+/// manifest, and region-membership work never starve behind Zstd decode.
+fn max_blocking_threads() -> usize {
+    max_streaming_decode_tasks() + 4
+}
 /// Upper bound for dropping the Tokio runtime after the tracker reports idle.
 /// The 35 s budget in the plan covers reclaiming tasks, which `wait_until_idle`
 /// already enforces before this point.
@@ -99,6 +118,7 @@ impl DatabaseRuntime {
             tracker,
             runtime_handle,
             decode_semaphore: Arc::new(Semaphore::new(MAX_DECODE_TASKS)),
+            streaming_decode_semaphore: Arc::new(Semaphore::new(max_streaming_decode_tasks())),
             close_tx,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
         });
@@ -184,8 +204,8 @@ fn runtime_owner(
     tracker: Arc<ActivityTracker>,
 ) {
     let runtime = match Builder::new_multi_thread()
-        .worker_threads(RUNTIME_WORKER_THREADS)
-        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .worker_threads(runtime_worker_threads())
+        .max_blocking_threads(max_blocking_threads())
         .thread_name("duckice-worker")
         .enable_all()
         .build()
@@ -230,6 +250,7 @@ struct RuntimeState {
     tracker: Arc<ActivityTracker>,
     runtime_handle: Handle,
     decode_semaphore: Arc<Semaphore>,
+    streaming_decode_semaphore: Arc<Semaphore>,
     close_tx: watch::Sender<bool>,
     shutdown_tx: Mutex<Option<Sender<()>>>,
 }
@@ -462,12 +483,29 @@ impl Execution {
         }))
     }
 
-    /// Acquire one of the database-wide decode permits.
+    /// Acquire one of the database-wide decode permits (GFS 4D path, cap 2).
     pub async fn acquire_decode_permit(&self) -> Result<DecodePermit, RuntimeError> {
         let execution = Arc::clone(&self.inner);
         let permit = acquire_owned_permit(
             Arc::clone(&execution.state),
             Arc::clone(&execution.state.decode_semaphore),
+            execution.deadline,
+        )
+        .await?;
+        execution.state.tracker.start_decode_permit()?;
+        Ok(DecodePermit {
+            permit: Some(permit),
+            execution,
+        })
+    }
+
+    /// Acquire one of the streaming decode permits (WN3 statistical Zstd path,
+    /// capped to `available_parallelism().clamp(2, 8)` with >= 4 spare blocking threads).
+    pub async fn acquire_streaming_decode_permit(&self) -> Result<DecodePermit, RuntimeError> {
+        let execution = Arc::clone(&self.inner);
+        let permit = acquire_owned_permit(
+            Arc::clone(&execution.state),
+            Arc::clone(&execution.state.streaming_decode_semaphore),
             execution.deadline,
         )
         .await?;
@@ -627,6 +665,72 @@ mod tests {
             Err(RuntimeError::DeadlineExceeded)
         );
         drop(execution);
+        assert_eq!(database.activity_counts(), (0, 0, 0));
+        database.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn blocking_pool_does_not_starve_when_streaming_decodes_are_saturated() {
+        let database = DatabaseRuntime::new().expect("database runtime");
+        let exec = database.begin_execution().expect("execution");
+        let cap = max_streaming_decode_tasks();
+        assert!((2..=8).contains(&cap));
+        assert!(max_blocking_threads() >= cap + 4);
+        let test_runtime = test_runtime();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let mut workers = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            let e = exec.clone();
+            let started = started_tx.clone();
+            let rel = release_rx.clone();
+            workers.push(
+                exec.spawn_tracked(async move {
+                    let permit = e.acquire_streaming_decode_permit().await.unwrap();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        started.send(()).unwrap();
+                        while !*rel.borrow() {
+                            std::thread::sleep(Duration::from_millis(2));
+                            let _ = rel.has_changed();
+                        }
+                    })
+                    .await;
+                })
+                .unwrap(),
+            );
+        }
+        drop(started_tx);
+        for _ in 0..cap {
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("streaming decode worker entered spawn_blocking");
+        }
+
+        // An unrelated DNS/manifest spawn_blocking call must finish promptly
+        // even while every streaming decode permit/worker is saturated.
+        let probe = test_runtime.block_on(async {
+            let task = exec
+                .spawn_tracked(async {
+                    tokio::task::spawn_blocking(|| 42u32).await.unwrap()
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_millis(500), task)
+                .await
+                .expect("blocking pool starved behind streaming decode workers")
+                .expect("join")
+                .expect("deadline")
+        });
+        assert_eq!(probe, 42);
+
+        release_tx.send(true).unwrap();
+        test_runtime.block_on(async {
+            for w in workers {
+                w.await.unwrap().unwrap();
+            }
+        });
+        drop(exec);
         assert_eq!(database.activity_counts(), (0, 0, 0));
         database.shutdown().expect("shutdown");
     }

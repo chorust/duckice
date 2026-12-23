@@ -1,6 +1,7 @@
-//! Planning and execution for WN3's global statistical layers.
+//! Planning and continuous lead-ordered streaming for WN3's statistical layers.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -9,84 +10,16 @@ use tokio_util::sync::CancellationToken;
 use zarrs::storage::AsyncReadableStorageTraits;
 
 use super::{
-    check_decode_budget, table_bytes, BlockError, ColumnarResult, Execution, MultiReader,
-    PlannedVariable, PointSlot, ReadStats, ReaderError, MAX_DECODE_BUFFER_BYTES,
+    table_bytes, BlockError, BudgetLease, BudgetTracker, ColumnarResult, Execution, MultiReader,
+    PlannedVariable, ReadStats, ReaderError, ResultLayout, StatisticalPoint,
+    MAX_DECODE_BUFFER_BYTES,
 };
 use crate::session::{redact, SessionError};
 use crate::statistic::{LayerSource, ReusableZstdDecoder, LARGE_WINDOW_EXTRA_BYTES};
 
 const MAX_STAT_FETCH_CONCURRENCY: usize = 8;
-const MAX_WINDOW_LEADS: usize = 24;
-const TARGET_WINDOW_RESULT_BYTES: u64 = 16 * 1024 * 1024;
-
-struct StreamBudget {
-    used: AtomicU64,
-    peak: AtomicU64,
-    ceiling: u64,
-}
-
-impl StreamBudget {
-    fn new(ceiling: u64) -> Self {
-        Self {
-            used: AtomicU64::new(0),
-            peak: AtomicU64::new(0),
-            ceiling,
-        }
-    }
-
-    fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<BudgetReservation> {
-        let mut cur = self.used.load(Ordering::Acquire);
-        loop {
-            let next = cur.checked_add(bytes)?;
-            if next > self.ceiling {
-                return None;
-            }
-            match self
-                .used
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    self.peak.fetch_max(next, Ordering::AcqRel);
-                    return Some(BudgetReservation {
-                        budget: Arc::clone(self),
-                        bytes,
-                    });
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    fn peak(&self) -> u64 {
-        self.peak.load(Ordering::Acquire)
-    }
-}
-
-struct BudgetReservation {
-    budget: Arc<StreamBudget>,
-    bytes: u64,
-}
-
-impl BudgetReservation {
-    fn add(&mut self, extra: u64) -> Result<(), ReaderError> {
-        let Some(added) = self.budget.try_reserve(extra) else {
-            return Err(ReaderError::Budget(
-                "zstd window exceeds decode buffer budget".into(),
-            ));
-        };
-        self.bytes = self.bytes.saturating_add(added.bytes);
-        std::mem::forget(added);
-        Ok(())
-    }
-}
-
-impl Drop for BudgetReservation {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
-        }
-    }
-}
+/// Coalesce streaming HTTP/1.1 bytes before hopping onto a blocking decode worker.
+const FEED_COALESCE_BYTES: usize = 256 * 1024;
 
 struct DecoderGuard {
     pool: Arc<Mutex<Vec<ReusableZstdDecoder>>>,
@@ -138,63 +71,745 @@ pub(super) fn reserve_layer_size_tables(
         .ok_or(BlockError::Budget)
 }
 
-pub(super) fn plan_window(
-    lead_count: usize,
-    max_decode_work_bytes: u64,
-    estimate: impl Fn(usize) -> Result<u64, ReaderError>,
-) -> Result<(usize, u64), ReaderError> {
-    let one_lead_bytes = estimate(1)?;
-    check_decode_budget(one_lead_bytes, max_decode_work_bytes)?;
-    let target = TARGET_WINDOW_RESULT_BYTES.min(MAX_DECODE_BUFFER_BYTES - max_decode_work_bytes);
-    let mut lo = 1;
-    let mut hi = lead_count.min(MAX_WINDOW_LEADS);
-    let mut best = 1;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        if estimate(mid)? <= target {
-            best = mid;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    Ok((
-        best,
-        check_decode_budget(estimate(best)?, max_decode_work_bytes)?,
-    ))
+struct DecodedLayer {
+    var_idx: usize,
+    lead_pos: usize,
+    fetched_bytes: u64,
+    fetch_us: u64,
+    decode_us: u64,
+    samples: Vec<f32>,
+}
+
+struct PendingLead {
+    result: ColumnarResult,
+    remaining_vars: usize,
+    lease: BudgetLease,
 }
 
 impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
     fn scatter_points(
-        &self,
         var: &PlannedVariable<S>,
-        points: &[PointSlot],
+        points: &[StatisticalPoint],
         values: impl IntoIterator<Item = f32>,
         row_lead_base: usize,
         col_values: &mut [f32],
         col_validity: &mut [u8],
-    ) -> Result<(), ReaderError> {
+    ) {
         for (point, value) in points.iter().zip(values) {
             if !crate::array::is_missing(value, &var.data.missing_values) {
-                let point_rows =
-                    self.spatial
-                        .point_rows(point.source)
-                        .ok_or(BlockError::PointOutOfRange {
-                            point: point.source,
-                            shape: var.shape,
-                        })?;
-                for offset in point_rows {
-                    let row_idx = row_lead_base + offset;
+                for row in point.row_start..point.row_end {
+                    let row_idx = row_lead_base + row as usize;
                     col_values[row_idx] = value;
                     col_validity[row_idx / 8] |= 1 << (row_idx % 8);
                 }
             }
         }
+    }
+
+    fn fill_missing_layer(
+        &self,
+        var_idx: usize,
+        row_lead_base: usize,
+        result: &mut ColumnarResult,
+        stats: &mut ReadStats,
+    ) -> Result<(), ReaderError> {
+        let var = &self.variables[var_idx];
+        let fill =
+            crate::statistic::missing_fill_value(&var.data.name, var.data.array.fill_value())?;
+        if !crate::array::is_missing(fill, &var.data.missing_values) {
+            Self::scatter_points(
+                var,
+                &var.spatial_points,
+                std::iter::repeat_n(fill, var.spatial_points.len()),
+                row_lead_base,
+                &mut result.values[var_idx],
+                &mut result.validities[var_idx],
+            );
+        }
+        stats.decoded_chunks += 1;
+        stats.decoded_elements += var.spatial_points.len();
         Ok(())
     }
 
-    /// Decode a contiguous slice of leads from statistical layers using bounded
-    /// concurrent HTTP/1.1 streams into reusable streaming Zstd decoders.
+    fn task_reserved_bytes(&self, var_idx: usize, lead_pos: usize, allow_split: bool) -> (bool, u64) {
+        let var = &self.variables[var_idx];
+        let source = &var.layer_sources[lead_pos];
+        let use_split = match source {
+            LayerSource::Virtual { range, .. } => {
+                let len = range.end - range.start;
+                allow_split
+                    && len > crate::transport::WN3_SPLIT_MIN_BYTES
+                    && len.saturating_add(var.decode_scratch_bytes) <= MAX_DECODE_BUFFER_BYTES
+            }
+            _ => false,
+        };
+        let bytes = match source {
+            LayerSource::Virtual { range, .. } if use_split => var
+                .decode_scratch_bytes
+                .saturating_add(range.end - range.start),
+            LayerSource::Virtual { .. } | LayerSource::Inline(_) => var.decode_scratch_bytes,
+            LayerSource::NativeRef { length, .. } => {
+                var.decode_scratch_bytes.saturating_add(*length)
+            }
+            #[cfg(test)]
+            LayerSource::StoreFallback { length, .. } => {
+                var.decode_scratch_bytes.saturating_add(*length)
+            }
+            LayerSource::Missing => 0,
+        };
+        (use_split, bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_layer_task(
+        &self,
+        tasks: &mut JoinSet<Result<DecodedLayer, ReaderError>>,
+        var_idx: usize,
+        lead_pos: usize,
+        use_split: bool,
+        reservation: BudgetLease,
+        decoder_pool: &Arc<Mutex<Vec<ReusableZstdDecoder>>>,
+        execution: &Execution,
+        cancel_token: &CancellationToken,
+    ) {
+        let var = &self.variables[var_idx];
+        let source = var.layer_sources[lead_pos].clone();
+        let (layer, _) = var.statistical_layer.expect("statistical layer");
+        let name = var.data.name.clone();
+        let shape = var.chunk_shape;
+        let points = Arc::clone(&var.spatial_points);
+        let exec = execution.clone();
+        let cancel = cancel_token.clone();
+        let pool = Arc::clone(decoder_pool);
+        let session = self.session.clone();
+        let transport_exec = self.transport_execution.clone();
+        #[cfg(test)]
+        let data = Arc::clone(&var.data);
+
+        tasks.spawn(async move {
+            let decode_whole = |encoded: bytes::Bytes,
+                                fetch_us: u64,
+                                exec: Execution,
+                                cancel: CancellationToken,
+                                reservation: BudgetLease,
+                                pool: Arc<Mutex<Vec<ReusableZstdDecoder>>>,
+                                name: String,
+                                points: Arc<[StatisticalPoint]>| async move {
+                let fetched_bytes = encoded.len() as u64;
+                let permit = exec.acquire_streaming_decode_permit().await?;
+                let exec_blocking = exec.clone();
+                let (samples, decode_us) = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _reservation = reservation;
+                    let mut decoder = DecoderGuard::acquire(pool)?;
+                    let started = Instant::now();
+                    let samples = decoder.as_mut().decode_slice(
+                        layer,
+                        &name,
+                        &encoded,
+                        shape,
+                        &points,
+                        &exec_blocking,
+                        &|| cancel.is_cancelled(),
+                        &mut || _reservation.try_add(LARGE_WINDOW_EXTRA_BYTES),
+                    )?;
+                    Ok::<_, ReaderError>((samples, started.elapsed().as_micros() as u64))
+                })
+                .await
+                .map_err(|e| {
+                    ReaderError::Session(SessionError::Transport(redact(&format!(
+                        "statistical decode task failed: {e}"
+                    ))))
+                })??;
+                Ok(DecodedLayer {
+                    var_idx,
+                    lead_pos,
+                    fetched_bytes,
+                    fetch_us,
+                    decode_us,
+                    samples,
+                })
+            };
+
+            match source {
+                LayerSource::Virtual {
+                    url,
+                    range,
+                    checksum,
+                } => {
+                    let texec = transport_exec.ok_or_else(|| {
+                        ReaderError::Session(SessionError::Internal(
+                            "missing transport execution for WN3 virtual chunk".into(),
+                        ))
+                    })?;
+                    if use_split {
+                        let fetch_started = Instant::now();
+                        let encoded = crate::transport::fetch_wn3_chunk_split(
+                            &url,
+                            &range,
+                            checksum.as_ref(),
+                            crate::transport::WN3_SINGLE_LAYER_MAX_PARTS,
+                            &texec,
+                        )
+                        .await
+                        .map_err(SessionError::from)?;
+                        let fetch_us = fetch_started.elapsed().as_micros() as u64;
+                        decode_whole(encoded, fetch_us, exec, cancel, reservation, pool, name, points)
+                            .await
+                    } else {
+                        let mut fetch_us = 0u64;
+                        let mut decode_us = 0u64;
+                        let mut fetched_bytes = 0u64;
+                        let open_started = Instant::now();
+                        let (mut stream, _) = crate::transport::open_wn3_chunk_stream(
+                            &url,
+                            &range,
+                            checksum.as_ref(),
+                            &texec,
+                        )
+                        .await
+                        .map_err(SessionError::from)?;
+                        fetch_us =
+                            fetch_us.saturating_add(open_started.elapsed().as_micros() as u64);
+                        let expected_len = stream.expected_len();
+                        let mut decoder = DecoderGuard::acquire(pool)?;
+                        let mut state = decoder.as_mut().begin_layer(
+                            layer,
+                            &name,
+                            shape,
+                            Some(expected_len),
+                        )?;
+                        let mut pending_in = Vec::<u8>::with_capacity(FEED_COALESCE_BYTES);
+                        let flush = |decoder: DecoderGuard,
+                                     mut state: crate::statistic::LayerStreamState,
+                                     mut buf: Vec<u8>,
+                                     exec: Execution,
+                                     cancel: CancellationToken,
+                                     reservation: BudgetLease,
+                                     name: String,
+                                     points: Arc<[StatisticalPoint]>| async move {
+                            let permit = exec.acquire_streaming_decode_permit().await?;
+                            let exec_blocking = exec.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let mut decoder = decoder;
+                                let started = Instant::now();
+                                decoder.as_mut().feed(
+                                    &mut state,
+                                    &name,
+                                    &buf,
+                                    &points,
+                                    &exec_blocking,
+                                    &|| cancel.is_cancelled(),
+                                    &mut || reservation.try_add(LARGE_WINDOW_EXTRA_BYTES),
+                                )?;
+                                let elapsed = started.elapsed().as_micros() as u64;
+                                buf.clear();
+                                Ok::<_, ReaderError>((decoder, state, buf, elapsed))
+                            })
+                            .await
+                            .map_err(|e| {
+                                ReaderError::Session(SessionError::Transport(redact(&format!(
+                                    "statistical decode task failed: {e}"
+                                ))))
+                            })?
+                        };
+                        loop {
+                            exec.check_active()?;
+                            if cancel.is_cancelled() {
+                                return Err(SessionError::Transport(
+                                    "HTTPS request cancelled".into(),
+                                )
+                                .into());
+                            }
+                            let read_started = Instant::now();
+                            let chunk = stream.next_chunk().await.map_err(SessionError::from)?;
+                            fetch_us =
+                                fetch_us.saturating_add(read_started.elapsed().as_micros() as u64);
+                            let Some(chunk) = chunk else {
+                                break;
+                            };
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            fetched_bytes = fetched_bytes.saturating_add(chunk.len() as u64);
+                            pending_in.extend_from_slice(&chunk);
+                            if pending_in.len() >= FEED_COALESCE_BYTES {
+                                let (d, s, b, elapsed) = flush(
+                                    decoder,
+                                    state,
+                                    pending_in,
+                                    exec.clone(),
+                                    cancel.clone(),
+                                    reservation.clone(),
+                                    name.clone(),
+                                    Arc::clone(&points),
+                                )
+                                .await?;
+                                decoder = d;
+                                state = s;
+                                pending_in = b;
+                                decode_us = decode_us.saturating_add(elapsed);
+                            }
+                        }
+                        if !pending_in.is_empty() {
+                            let (d, s, _b, elapsed) = flush(
+                                decoder,
+                                state,
+                                pending_in,
+                                exec.clone(),
+                                cancel.clone(),
+                                reservation.clone(),
+                                name.clone(),
+                                Arc::clone(&points),
+                            )
+                            .await?;
+                            decoder = d;
+                            state = s;
+                            decode_us = decode_us.saturating_add(elapsed);
+                        }
+                        let fin_started = Instant::now();
+                        let samples = decoder.as_mut().finish(state, &name)?;
+                        decode_us =
+                            decode_us.saturating_add(fin_started.elapsed().as_micros() as u64);
+                        Ok(DecodedLayer {
+                            var_idx,
+                            lead_pos,
+                            fetched_bytes,
+                            fetch_us,
+                            decode_us,
+                            samples,
+                        })
+                    }
+                }
+                LayerSource::Inline(encoded) => {
+                    decode_whole(encoded, 0, exec, cancel, reservation, pool, name, points).await
+                }
+                LayerSource::NativeRef {
+                    path,
+                    coords,
+                    length,
+                } => {
+                    let session = session.ok_or_else(|| {
+                        ReaderError::Session(SessionError::Internal(
+                            "missing session for native statistical layer".into(),
+                        ))
+                    })?;
+                    let fetch_started = Instant::now();
+                    let reader = session
+                        .get_chunk_reader(&path, &coords, &icechunk::format::ByteRange::ALL)
+                        .await
+                        .map_err(|e| {
+                            SessionError::Transport(redact(&format!(
+                                "reading {name} layer failed: {e}"
+                            )))
+                        })?
+                        .ok_or_else(|| {
+                            SessionError::Transport(
+                                "statistical layer is missing from the snapshot".into(),
+                            )
+                        })?;
+                    let encoded = reader.await.map_err(|e| {
+                        SessionError::Transport(redact(&format!(
+                            "reading {name} layer failed: {e}"
+                        )))
+                    })?;
+                    let fetch_us = fetch_started.elapsed().as_micros() as u64;
+                    if encoded.len() as u64 != length {
+                        return Err(SessionError::Transport(
+                            "statistical layer length differs from the snapshot manifest".into(),
+                        )
+                        .into());
+                    }
+                    decode_whole(encoded, fetch_us, exec, cancel, reservation, pool, name, points)
+                        .await
+                }
+                #[cfg(test)]
+                LayerSource::StoreFallback { key, length } => {
+                    let fetch_started = Instant::now();
+                    let storage = data.array.storage();
+                    let encoded = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(SessionError::Transport("HTTPS request cancelled".into()).into());
+                        }
+                        res = storage.get(&key) => res,
+                    }
+                    .map_err(|e| {
+                        SessionError::Transport(redact(&format!(
+                            "reading {name} layer failed: {e}"
+                        )))
+                    })?
+                    .ok_or_else(|| {
+                        SessionError::Transport(
+                            "statistical layer is missing from the snapshot".into(),
+                        )
+                    })?;
+                    let fetch_us = fetch_started.elapsed().as_micros() as u64;
+                    if encoded.len() as u64 != length {
+                        return Err(SessionError::Transport(
+                            "statistical layer length differs from the snapshot manifest".into(),
+                        )
+                        .into());
+                    }
+                    decode_whole(encoded, fetch_us, exec, cancel, reservation, pool, name, points)
+                        .await
+                }
+                LayerSource::Missing => unreachable!(),
+            }
+        });
+    }
+
+    /// Continuous lead-ordered streaming ring: no 24-lead barrier and no
+    /// `wait_for_batch_release`. Prefetches subsequent leads while earlier
+    /// `BudgetLease`s are held by DuckDB, bounded strictly by `BudgetTracker`.
+    pub(super) async fn read_statistical_stream<E, F, Fut>(
+        &self,
+        execution: &Execution,
+        cancel_token: Option<&CancellationToken>,
+        mut emit: F,
+    ) -> Result<ReadStats, E>
+    where
+        E: From<ReaderError>,
+        F: FnMut(ColumnarResult, Option<BudgetLease>) -> Fut,
+        Fut: Future<Output = Result<(), E>>,
+    {
+        let rows_per_lead = self.spatial.latitude.len();
+        let variable_count = self.variables.len();
+        let layout = ResultLayout {
+            row_count: self.row_count,
+            repo_uri: &self.repo_uri,
+            snapshot_id: &self.snapshot_id,
+            region_ids: &self.region_ids,
+            points: &self.points,
+        };
+        let overhead = layout.estimate_overhead(
+            self.variables
+                .iter()
+                .map(|v| (v.data.name.as_str(), v.data.units.as_deref())),
+            &self.spatial.entities,
+        )?;
+        let lead_result_bytes =
+            layout.estimate_per_lead(rows_per_lead, variable_count, &self.spatial.entities)?;
+        let budget = BudgetTracker::new(MAX_DECODE_BUFFER_BYTES);
+        let base_lease = budget.try_reserve(overhead).ok_or_else(|| {
+            ReaderError::Budget("statistical stream overhead exceeds 128 MiB budget".into())
+        })?;
+        let stream_cancel = CancellationToken::new();
+        let (ready_tx, mut ready_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(ColumnarResult, BudgetLease)>();
+
+        let fetcher = self.run_statistical_ring(
+            budget.clone(),
+            lead_result_bytes,
+            execution,
+            cancel_token,
+            &stream_cancel,
+            ready_tx,
+        );
+        let consumer = async {
+            while let Some((window, lease)) = ready_rx.recv().await {
+                emit(window, Some(lease)).await?;
+            }
+            Ok::<(), E>(())
+        };
+
+        tokio::pin!(fetcher);
+        tokio::pin!(consumer);
+        let mut consumer_done = false;
+        let mut fetcher_result: Option<Result<ReadStats, ReaderError>> = None;
+
+        let result = loop {
+            tokio::select! {
+                biased;
+                res = &mut fetcher, if fetcher_result.is_none() => {
+                    match res {
+                        Ok(stats) => {
+                            fetcher_result = Some(Ok(stats));
+                            if consumer_done {
+                                break Ok(fetcher_result.take().unwrap().unwrap());
+                            }
+                        }
+                        Err(err) => {
+                            stream_cancel.cancel();
+                            break Err(E::from(err));
+                        }
+                    }
+                }
+                res = &mut consumer, if !consumer_done => {
+                    match res {
+                        Ok(()) => {
+                            consumer_done = true;
+                            if let Some(fres) = fetcher_result.take() {
+                                break fres.map_err(E::from);
+                            }
+                        }
+                        Err(err) => {
+                            // Sink failed or cancelled (e.g. early LIMIT / interrupt).
+                            // Signal the ring fetcher and await shutdown so permits
+                            // release deterministically before returning.
+                            stream_cancel.cancel();
+                            if fetcher_result.is_none() {
+                                let _ = fetcher.await;
+                            }
+                            break Err(err);
+                        }
+                    }
+                }
+            }
+        };
+
+        drop(base_lease);
+        result
+    }
+
+    async fn run_statistical_ring(
+        &self,
+        budget: Arc<BudgetTracker>,
+        lead_result_bytes: u64,
+        execution: &Execution,
+        external_cancel: Option<&CancellationToken>,
+        stream_cancel: &CancellationToken,
+        ready_tx: tokio::sync::mpsc::UnboundedSender<(ColumnarResult, BudgetLease)>,
+    ) -> Result<ReadStats, ReaderError> {
+        let rows_per_lead = self.spatial.latitude.len();
+        let variable_count = self.variables.len();
+        let task_count = self.leads.len() * variable_count;
+        let mut next_task = 0usize;
+        let mut next_emit_lead = 0usize;
+        let decoder_pool = Arc::new(Mutex::new(Vec::<ReusableZstdDecoder>::new()));
+        let mut tasks: JoinSet<Result<DecodedLayer, ReaderError>> = JoinSet::new();
+        let mut pending: BTreeMap<usize, PendingLead> = BTreeMap::new();
+        let mut stats = ReadStats {
+            peak_buffer_bytes: self.projected_buffer_bytes,
+            ..ReadStats::default()
+        };
+        let task_cancel = CancellationToken::new();
+
+        let is_cancelled = || {
+            stream_cancel.is_cancelled()
+                || external_cancel.is_some_and(CancellationToken::is_cancelled)
+                || ready_tx.is_closed()
+        };
+
+        let flush_ready = |pending: &mut BTreeMap<usize, PendingLead>,
+                           next_emit: &mut usize,
+                           tx: &tokio::sync::mpsc::UnboundedSender<(
+            ColumnarResult,
+            BudgetLease,
+        )>| {
+            while pending
+                .get(next_emit)
+                .is_some_and(|lead| lead.remaining_vars == 0)
+            {
+                let lead = pending.remove(next_emit).unwrap();
+                *next_emit += 1;
+                if tx.send((lead.result, lead.lease)).is_err() {
+                    return false;
+                }
+            }
+            true
+        };
+
+        while next_task < task_count || !tasks.is_empty() {
+            if let Err(err) = execution.check_active() {
+                task_cancel.cancel();
+                tasks.shutdown().await;
+                return Err(err.into());
+            }
+            if is_cancelled() {
+                task_cancel.cancel();
+                tasks.shutdown().await;
+                return Err(ReaderError::Session(SessionError::Transport(
+                    "HTTPS request cancelled".into(),
+                )));
+            }
+
+            while next_task < task_count && tasks.len() < MAX_STAT_FETCH_CONCURRENCY {
+                let lead_pos = next_task / variable_count;
+                let var_idx = next_task % variable_count;
+                let is_missing = matches!(
+                    self.variables[var_idx].layer_sources[lead_pos],
+                    LayerSource::Missing
+                );
+
+                // Ensure PendingLead + BudgetLease exist before spawning any variable
+                // for `lead_pos` so the head lead can never starve behind later leads.
+                if !pending.contains_key(&lead_pos) {
+                    let Some(lead_lease) = budget.try_reserve(lead_result_bytes) else {
+                        break;
+                    };
+                    let result = match self.build_window(&self.leads[lead_pos..lead_pos + 1]) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            task_cancel.cancel();
+                            tasks.shutdown().await;
+                            return Err(err);
+                        }
+                    };
+                    pending.insert(
+                        lead_pos,
+                        PendingLead {
+                            result,
+                            remaining_vars: variable_count,
+                            lease: lead_lease,
+                        },
+                    );
+                }
+
+                if is_missing {
+                    next_task += 1;
+                    let lead = pending.get_mut(&lead_pos).expect("pending lead exists");
+                    if let Err(err) =
+                        self.fill_missing_layer(var_idx, 0, &mut lead.result, &mut stats)
+                    {
+                        task_cancel.cancel();
+                        tasks.shutdown().await;
+                        return Err(err);
+                    }
+                    lead.remaining_vars -= 1;
+                    if !flush_ready(&mut pending, &mut next_emit_lead, &ready_tx) {
+                        task_cancel.cancel();
+                        tasks.shutdown().await;
+                        return Err(ReaderError::Session(SessionError::Transport(
+                            "HTTPS request cancelled".into(),
+                        )));
+                    }
+                    continue;
+                }
+
+                let (use_split, task_bytes) =
+                    self.task_reserved_bytes(var_idx, lead_pos, task_count == 1);
+                let Some(task_lease) = budget.try_reserve(task_bytes) else {
+                    break;
+                };
+                next_task += 1;
+                self.spawn_layer_task(
+                    &mut tasks,
+                    var_idx,
+                    lead_pos,
+                    use_split,
+                    task_lease,
+                    &decoder_pool,
+                    execution,
+                    &task_cancel,
+                );
+            }
+
+            if tasks.is_empty() && next_task < task_count {
+                // Waiting for DuckDB to release one or more BudgetLeases via
+                // duckice_release_batch (notified asynchronously on Drop).
+                let notified = budget.notified();
+                tokio::pin!(notified);
+                // Re-check after registering the waiter to avoid lost wakeups.
+                if let Some(lead_lease) = budget.try_reserve(lead_result_bytes) {
+                    drop(lead_lease);
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stream_cancel.cancelled() => {
+                        task_cancel.cancel();
+                        tasks.shutdown().await;
+                        return Err(ReaderError::Session(SessionError::Transport(
+                            "HTTPS request cancelled".into(),
+                        )));
+                    }
+                    _ = async {
+                        if let Some(tok) = external_cancel {
+                            tok.cancelled().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        task_cancel.cancel();
+                        tasks.shutdown().await;
+                        return Err(ReaderError::Session(SessionError::Transport(
+                            "HTTPS request cancelled".into(),
+                        )));
+                    }
+                    _ = &mut notified => continue,
+                }
+            }
+
+            if tasks.is_empty() {
+                break;
+            }
+
+            let joined = tokio::select! {
+                biased;
+                _ = stream_cancel.cancelled() => {
+                    task_cancel.cancel();
+                    tasks.shutdown().await;
+                    return Err(ReaderError::Session(SessionError::Transport(
+                        "HTTPS request cancelled".into(),
+                    )));
+                }
+                _ = async {
+                    if let Some(tok) = external_cancel {
+                        tok.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    task_cancel.cancel();
+                    tasks.shutdown().await;
+                    return Err(ReaderError::Session(SessionError::Transport(
+                        "HTTPS request cancelled".into(),
+                    )));
+                }
+                Some(joined) = tasks.join_next() => joined,
+            };
+
+            let decoded = match joined
+                .map_err(|e| {
+                    ReaderError::Session(SessionError::Transport(redact(&format!(
+                        "statistical layer task failed: {e}"
+                    ))))
+                })
+                .and_then(|res| res)
+            {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    task_cancel.cancel();
+                    tasks.shutdown().await;
+                    return Err(err);
+                }
+            };
+            stats.fetch_us = stats.fetch_us.saturating_add(decoded.fetch_us);
+            stats.decode_us = stats.decode_us.saturating_add(decoded.decode_us);
+            stats.fetched_bytes = stats.fetched_bytes.saturating_add(decoded.fetched_bytes);
+            let var = &self.variables[decoded.var_idx];
+            let lead = pending
+                .get_mut(&decoded.lead_pos)
+                .expect("pending lead exists");
+            Self::scatter_points(
+                var,
+                &var.spatial_points,
+                decoded.samples.iter().copied(),
+                0,
+                &mut lead.result.values[decoded.var_idx],
+                &mut lead.result.validities[decoded.var_idx],
+            );
+            lead.remaining_vars -= 1;
+            stats.decoded_chunks += 1;
+            stats.decoded_elements += decoded.samples.len();
+            if !flush_ready(&mut pending, &mut next_emit_lead, &ready_tx) {
+                task_cancel.cancel();
+                tasks.shutdown().await;
+                return Err(ReaderError::Session(SessionError::Transport(
+                    "HTTPS request cancelled".into(),
+                )));
+            }
+            debug_assert!(rows_per_lead > 0);
+        }
+
+        stats.peak_buffer_bytes = stats.peak_buffer_bytes.max(budget.peak());
+        drop(ready_tx);
+        Ok(stats)
+    }
+
+    /// Decode a contiguous slice of leads into one `ColumnarResult` (used by `read_all`).
     pub(super) async fn read_statistical_window(
         &self,
         lead_range: std::ops::Range<usize>,
@@ -205,29 +820,22 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
     ) -> Result<ColumnarResult, ReaderError> {
         let rows_per_lead = self.spatial.latitude.len();
         let mut result = self.build_window(&self.leads[lead_range.clone()])?;
-
-        struct DecodedLayer {
-            var_idx: usize,
-            local_lead_pos: usize,
-            fetched_bytes: u64,
-            fetch_us: u64,
-            decode_us: u64,
-            samples: Vec<f32>,
-        }
-
-        // The planner already checked the size of this lead-by-variable table.
         let variable_count = self.variables.len();
         let task_count = lead_range.len() * variable_count;
         let mut next_task = 0;
         let decoder_pool = Arc::new(Mutex::new(Vec::<ReusableZstdDecoder>::new()));
         let mut tasks: JoinSet<Result<DecodedLayer, ReaderError>> = JoinSet::new();
-        let budget = Arc::new(StreamBudget::new(
-            MAX_DECODE_BUFFER_BYTES.saturating_sub(window_result_bytes),
-        ));
+        let budget = BudgetTracker::new(MAX_DECODE_BUFFER_BYTES.saturating_sub(window_result_bytes));
+        let task_cancel = CancellationToken::new();
 
         while next_task < task_count || !tasks.is_empty() {
-            execution.check_active()?;
+            if let Err(err) = execution.check_active() {
+                task_cancel.cancel();
+                tasks.shutdown().await;
+                return Err(err.into());
+            }
             if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                task_cancel.cancel();
                 tasks.shutdown().await;
                 return Err(ReaderError::Session(SessionError::Transport(
                     "HTTPS request cancelled".into(),
@@ -238,401 +846,35 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                 let var_idx = next_task % variable_count;
                 let local_lead_pos = next_task / variable_count;
                 let lead_pos = lead_range.start + local_lead_pos;
-                let var = &self.variables[var_idx];
-                let source = &var.layer_sources[lead_pos];
-                if matches!(source, LayerSource::Missing) {
+                if matches!(
+                    self.variables[var_idx].layer_sources[lead_pos],
+                    LayerSource::Missing
+                ) {
                     next_task += 1;
-                    let fill = crate::statistic::missing_fill_value(
-                        &var.data.name,
-                        var.data.array.fill_value(),
+                    self.fill_missing_layer(
+                        var_idx,
+                        local_lead_pos * rows_per_lead,
+                        &mut result,
+                        stats,
                     )?;
-                    if !crate::array::is_missing(fill, &var.data.missing_values) {
-                        let row_lead_base = local_lead_pos * rows_per_lead;
-                        self.scatter_points(
-                            var,
-                            &var.spatial_points,
-                            std::iter::repeat_n(fill, var.spatial_points.len()),
-                            row_lead_base,
-                            &mut result.values[var_idx],
-                            &mut result.validities[var_idx],
-                        )?;
-                    }
-                    stats.decoded_chunks += 1;
-                    stats.decoded_elements += var.spatial_points.len();
                     continue;
                 }
-
-                let use_split = match source {
-                    LayerSource::Virtual { range, .. } => {
-                        let len = range.end - range.start;
-                        task_count == 1
-                            && len > crate::transport::WN3_SPLIT_MIN_BYTES
-                            && window_result_bytes
-                                .saturating_add(len)
-                                .saturating_add(var.decode_scratch_bytes)
-                                <= MAX_DECODE_BUFFER_BYTES
-                    }
-                    _ => false,
-                };
-                let task_bytes = match source {
-                    LayerSource::Virtual { range, .. } if use_split => var
-                        .decode_scratch_bytes
-                        .saturating_add(range.end - range.start),
-                    LayerSource::Virtual { .. } | LayerSource::Inline(_) => {
-                        var.decode_scratch_bytes
-                    }
-                    LayerSource::NativeRef { length, .. } => {
-                        var.decode_scratch_bytes.saturating_add(*length)
-                    }
-                    #[cfg(test)]
-                    LayerSource::StoreFallback { length, .. } => {
-                        var.decode_scratch_bytes.saturating_add(*length)
-                    }
-                    LayerSource::Missing => unreachable!(),
-                };
-                let Some(mut reservation) = budget.try_reserve(task_bytes) else {
+                let (use_split, task_bytes) =
+                    self.task_reserved_bytes(var_idx, lead_pos, task_count == 1);
+                let Some(reservation) = budget.try_reserve(task_bytes) else {
                     break;
                 };
-
                 next_task += 1;
-                let source = source.clone();
-                let (layer, _) = var.statistical_layer.expect("statistical layer");
-                let name = var.data.name.clone();
-                let shape = var.chunk_shape;
-                let points = Arc::clone(&var.spatial_points);
-                let exec = execution.clone();
-                let cancel = cancel_token.cloned();
-                let pool = Arc::clone(&decoder_pool);
-                let session = self.session.clone();
-                let transport_exec = self.transport_execution.clone();
-                #[cfg(test)]
-                let data = Arc::clone(&var.data);
-
-                tasks.spawn(async move {
-                    let is_cancelled = || cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
-                    match source {
-                        LayerSource::Virtual {
-                            url,
-                            range,
-                            checksum,
-                        } => {
-                            let texec = transport_exec.ok_or_else(|| {
-                                ReaderError::Session(SessionError::Internal(
-                                    "missing transport execution for WN3 virtual chunk".into(),
-                                ))
-                            })?;
-                            if use_split {
-                                let fetch_started = Instant::now();
-                                let encoded = crate::transport::fetch_wn3_chunk_split(
-                                    &url,
-                                    &range,
-                                    checksum.as_ref(),
-                                    crate::transport::WN3_SINGLE_LAYER_MAX_PARTS,
-                                    &texec,
-                                )
-                                .await
-                                .map_err(SessionError::from)?;
-                                let fetch_us = fetch_started.elapsed().as_micros() as u64;
-                                let fetched_bytes = encoded.len() as u64;
-                                let permit = exec.acquire_decode_permit().await?;
-                                let exec_blocking = exec.clone();
-                                let (samples, decode_us) = tokio::task::spawn_blocking(move || {
-                                    let _permit = permit;
-                                    let mut reservation = reservation;
-                                    let mut decoder = DecoderGuard::acquire(pool)?;
-                                    let started = Instant::now();
-                                    let samples = decoder.as_mut().decode_slice(
-                                        layer,
-                                        &name,
-                                        &encoded,
-                                        shape,
-                                        &points,
-                                        &exec_blocking,
-                                        &|| {
-                                            cancel
-                                                .as_ref()
-                                                .is_some_and(CancellationToken::is_cancelled)
-                                        },
-                                        &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
-                                    )?;
-                                    Ok::<_, ReaderError>((
-                                        samples,
-                                        started.elapsed().as_micros() as u64,
-                                    ))
-                                })
-                                .await
-                                .map_err(|e| {
-                                    ReaderError::Session(SessionError::Transport(redact(&format!(
-                                        "statistical decode task failed: {e}"
-                                    ))))
-                                })??;
-                                Ok(DecodedLayer {
-                                    var_idx,
-                                    local_lead_pos,
-                                    fetched_bytes,
-                                    fetch_us,
-                                    decode_us,
-                                    samples,
-                                })
-                            } else {
-                                let mut fetch_us = 0u64;
-                                let mut decode_us = 0u64;
-                                let mut fetched_bytes = 0u64;
-                                let open_started = Instant::now();
-                                let (mut stream, _) = crate::transport::open_wn3_chunk_stream(
-                                    &url,
-                                    &range,
-                                    checksum.as_ref(),
-                                    &texec,
-                                )
-                                .await
-                                .map_err(SessionError::from)?;
-                                fetch_us =
-                                    fetch_us.saturating_add(open_started.elapsed().as_micros() as u64);
-                                let expected_len = stream.expected_len();
-                                let mut decoder = DecoderGuard::acquire(pool)?;
-                                let mut state = decoder.as_mut().begin_layer(
-                                    layer,
-                                    &name,
-                                    shape,
-                                    Some(expected_len),
-                                )?;
-                                loop {
-                                    let read_started = Instant::now();
-                                    let chunk = stream
-                                        .next_chunk()
-                                        .await
-                                        .map_err(SessionError::from)?;
-                                    fetch_us = fetch_us
-                                        .saturating_add(read_started.elapsed().as_micros() as u64);
-                                    let Some(chunk) = chunk else {
-                                        break;
-                                    };
-                                    if chunk.is_empty() {
-                                        continue;
-                                    }
-                                    fetched_bytes = fetched_bytes.saturating_add(chunk.len() as u64);
-                                    let dec_started = Instant::now();
-                                    decoder.as_mut().feed(
-                                        &mut state,
-                                        &name,
-                                        &chunk,
-                                        &points,
-                                        &exec,
-                                        &is_cancelled,
-                                        &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
-                                    )?;
-                                    decode_us = decode_us
-                                        .saturating_add(dec_started.elapsed().as_micros() as u64);
-                                    tokio::task::yield_now().await;
-                                }
-                                let fin_started = Instant::now();
-                                let samples = decoder.as_mut().finish(state, &name)?;
-                                decode_us =
-                                    decode_us.saturating_add(fin_started.elapsed().as_micros() as u64);
-                                Ok(DecodedLayer {
-                                    var_idx,
-                                    local_lead_pos,
-                                    fetched_bytes,
-                                    fetch_us,
-                                    decode_us,
-                                    samples,
-                                })
-                            }
-                        }
-                        LayerSource::Inline(encoded) => {
-                            let fetched_bytes = encoded.len() as u64;
-                            let permit = exec.acquire_decode_permit().await?;
-                            let exec_blocking = exec.clone();
-                            let (samples, decode_us) = tokio::task::spawn_blocking(move || {
-                                let _permit = permit;
-                                let mut reservation = reservation;
-                                let mut decoder = DecoderGuard::acquire(pool)?;
-                                let started = Instant::now();
-                                let samples = decoder.as_mut().decode_slice(
-                                    layer,
-                                    &name,
-                                    &encoded,
-                                    shape,
-                                    &points,
-                                    &exec_blocking,
-                                    &|| {
-                                        cancel
-                                            .as_ref()
-                                            .is_some_and(CancellationToken::is_cancelled)
-                                    },
-                                    &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
-                                )?;
-                                Ok::<_, ReaderError>((
-                                    samples,
-                                    started.elapsed().as_micros() as u64,
-                                ))
-                            })
-                            .await
-                            .map_err(|e| {
-                                ReaderError::Session(SessionError::Transport(redact(&format!(
-                                    "statistical decode task failed: {e}"
-                                ))))
-                            })??;
-                            Ok(DecodedLayer {
-                                var_idx,
-                                local_lead_pos,
-                                fetched_bytes,
-                                fetch_us: 0,
-                                decode_us,
-                                samples,
-                            })
-                        }
-                        LayerSource::NativeRef {
-                            path,
-                            coords,
-                            length,
-                        } => {
-                            let session = session.ok_or_else(|| {
-                                ReaderError::Session(SessionError::Internal(
-                                    "missing session for native statistical layer".into(),
-                                ))
-                            })?;
-                            let fetch_started = Instant::now();
-                            let reader = session
-                                .get_chunk_reader(&path, &coords, &icechunk::format::ByteRange::ALL)
-                                .await
-                                .map_err(|e| {
-                                    SessionError::Transport(redact(&format!(
-                                        "reading {name} layer failed: {e}"
-                                    )))
-                                })?
-                                .ok_or_else(|| {
-                                    SessionError::Transport(
-                                        "statistical layer is missing from the snapshot".into(),
-                                    )
-                                })?;
-                            let encoded = reader.await.map_err(|e| {
-                                SessionError::Transport(redact(&format!(
-                                    "reading {name} layer failed: {e}"
-                                )))
-                            })?;
-                            let fetch_us = fetch_started.elapsed().as_micros() as u64;
-                            if encoded.len() as u64 != length {
-                                return Err(SessionError::Transport(
-                                    "statistical layer length differs from the snapshot manifest"
-                                        .into(),
-                                )
-                                .into());
-                            }
-                            let fetched_bytes = encoded.len() as u64;
-                            let permit = exec.acquire_decode_permit().await?;
-                            let exec_blocking = exec.clone();
-                            let (samples, decode_us) = tokio::task::spawn_blocking(move || {
-                                let _permit = permit;
-                                let mut reservation = reservation;
-                                let mut decoder = DecoderGuard::acquire(pool)?;
-                                let started = Instant::now();
-                                let samples = decoder.as_mut().decode_slice(
-                                    layer,
-                                    &name,
-                                    &encoded,
-                                    shape,
-                                    &points,
-                                    &exec_blocking,
-                                    &|| {
-                                        cancel
-                                            .as_ref()
-                                            .is_some_and(CancellationToken::is_cancelled)
-                                    },
-                                    &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
-                                )?;
-                                Ok::<_, ReaderError>((
-                                    samples,
-                                    started.elapsed().as_micros() as u64,
-                                ))
-                            })
-                            .await
-                            .map_err(|e| {
-                                ReaderError::Session(SessionError::Transport(redact(&format!(
-                                    "statistical decode task failed: {e}"
-                                ))))
-                            })??;
-                            Ok(DecodedLayer {
-                                var_idx,
-                                local_lead_pos,
-                                fetched_bytes,
-                                fetch_us,
-                                decode_us,
-                                samples,
-                            })
-                        }
-                        #[cfg(test)]
-                        LayerSource::StoreFallback { key, length } => {
-                            let fetch_started = Instant::now();
-                            let encoded = data
-                                .array
-                                .storage()
-                                .get(&key)
-                                .await
-                                .map_err(|e| {
-                                    SessionError::Transport(redact(&format!(
-                                        "reading {name} layer failed: {e}"
-                                    )))
-                                })?
-                                .ok_or_else(|| {
-                                    SessionError::Transport(
-                                        "statistical layer is missing from the snapshot".into(),
-                                    )
-                                })?;
-                            let fetch_us = fetch_started.elapsed().as_micros() as u64;
-                            if encoded.len() as u64 != length {
-                                return Err(SessionError::Transport(
-                                    "statistical layer length differs from the snapshot manifest"
-                                        .into(),
-                                )
-                                .into());
-                            }
-                            let fetched_bytes = encoded.len() as u64;
-                            let permit = exec.acquire_decode_permit().await?;
-                            let exec_blocking = exec.clone();
-                            let (samples, decode_us) = tokio::task::spawn_blocking(move || {
-                                let _permit = permit;
-                                let mut reservation = reservation;
-                                let mut decoder = DecoderGuard::acquire(pool)?;
-                                let started = Instant::now();
-                                let samples = decoder.as_mut().decode_slice(
-                                    layer,
-                                    &name,
-                                    &encoded,
-                                    shape,
-                                    &points,
-                                    &exec_blocking,
-                                    &|| {
-                                        cancel
-                                            .as_ref()
-                                            .is_some_and(CancellationToken::is_cancelled)
-                                    },
-                                    &mut || reservation.add(LARGE_WINDOW_EXTRA_BYTES),
-                                )?;
-                                Ok::<_, ReaderError>((
-                                    samples,
-                                    started.elapsed().as_micros() as u64,
-                                ))
-                            })
-                            .await
-                            .map_err(|e| {
-                                ReaderError::Session(SessionError::Transport(redact(&format!(
-                                    "statistical decode task failed: {e}"
-                                ))))
-                            })??;
-                            Ok(DecodedLayer {
-                                var_idx,
-                                local_lead_pos,
-                                fetched_bytes,
-                                fetch_us,
-                                decode_us,
-                                samples,
-                            })
-                        }
-                        LayerSource::Missing => unreachable!(),
-                    }
-                });
+                self.spawn_layer_task(
+                    &mut tasks,
+                    var_idx,
+                    lead_pos,
+                    use_split,
+                    reservation,
+                    &decoder_pool,
+                    execution,
+                    &task_cancel,
+                );
             }
 
             if tasks.is_empty() {
@@ -655,6 +897,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             {
                 Ok(decoded) => decoded,
                 Err(err) => {
+                    task_cancel.cancel();
                     tasks.shutdown().await;
                     return Err(err);
                 }
@@ -663,22 +906,21 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             stats.decode_us = stats.decode_us.saturating_add(decoded.decode_us);
             stats.fetched_bytes = stats.fetched_bytes.saturating_add(decoded.fetched_bytes);
             let var = &self.variables[decoded.var_idx];
-            let row_lead_base = decoded.local_lead_pos * rows_per_lead;
-            self.scatter_points(
+            let local_lead_pos = decoded.lead_pos - lead_range.start;
+            Self::scatter_points(
                 var,
                 &var.spatial_points,
                 decoded.samples.iter().copied(),
-                row_lead_base,
+                local_lead_pos * rows_per_lead,
                 &mut result.values[decoded.var_idx],
                 &mut result.validities[decoded.var_idx],
-            )?;
+            );
             stats.decoded_chunks += 1;
             stats.decoded_elements += decoded.samples.len();
         }
         stats.peak_buffer_bytes = stats
             .peak_buffer_bytes
             .max(window_result_bytes.saturating_add(budget.peak()));
-
         Ok(result)
     }
 }
@@ -686,6 +928,11 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zarrs::storage::{
+        byte_range::ByteRangeIterator, store::AsyncMemoryStore, AsyncMaybeBytesIterator,
+        AsyncWritableStorageTraits, StorageError, StoreKey,
+    };
 
     #[test]
     fn task_budget_counts_every_statistical_layer_size_before_allocation() {
@@ -693,31 +940,303 @@ mod tests {
         let entry = size_of::<LayerSource>() as u64;
         let max_entries = (budget / entry) as usize;
         let remaining = budget - (max_entries as u64) * entry;
-        assert_eq!(reserve_layer_size_tables(budget, max_entries, 1), Ok(remaining));
+        assert_eq!(
+            reserve_layer_size_tables(budget, max_entries, 1),
+            Ok(remaining)
+        );
         assert_eq!(
             reserve_layer_size_tables(budget, max_entries + 1, 1),
             Err(BlockError::Budget)
         );
     }
 
-    #[test]
-    fn statistical_windows_respect_lead_and_byte_limits() {
-        const MIB: u64 = 1024 * 1024;
+    async fn build_48_lead_reader<S: AsyncReadableStorageTraits + 'static>(
+        store: Arc<S>,
+        raw_store: &AsyncMemoryStore,
+    ) -> MultiReader<S> {
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1, 1, 48, 1, 2],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 1, 1, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [
+                {"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": "zstd", "configuration": {"level": 1, "checksum": false}}
+            ],
+            "dimension_names": ["init_time", "statistic", "lead_time", "y", "x"]
+        });
+        raw_store
+            .set(
+                &StoreKey::new("wind/zarr.json").unwrap(),
+                serde_json::to_vec(&meta).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let mut sources = Vec::with_capacity(48);
+        for lead in 0u64..48 {
+            let mut raw = Vec::with_capacity(8);
+            raw.extend_from_slice(&(lead as f32).to_le_bytes());
+            raw.extend_from_slice(&(lead as f32 + 0.5).to_le_bytes());
+            let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+            let key = StoreKey::new(format!("wind/c/0/0/{lead}/0/0")).unwrap();
+            sources.push(LayerSource::StoreFallback {
+                key: key.clone(),
+                length: compressed.len() as u64,
+            });
+            raw_store.set(&key, compressed.into()).await.unwrap();
+        }
+        let coords = vec![
+            crate::array::ArrayShape {
+                shape: vec![1],
+                dimension_names: vec!["init_time".into()],
+            },
+            crate::array::ArrayShape {
+                shape: vec![1],
+                dimension_names: vec!["statistic".into()],
+            },
+            crate::array::ArrayShape {
+                shape: vec![48],
+                dimension_names: vec!["lead_time".into()],
+            },
+            crate::array::ArrayShape {
+                shape: vec![1],
+                dimension_names: vec!["y".into()],
+            },
+            crate::array::ArrayShape {
+                shape: vec![2],
+                dimension_names: vec!["x".into()],
+            },
+        ];
+        let data = crate::array::open_data(store, "wind", &coords)
+            .await
+            .unwrap();
+        let outer = crate::blocks::GridShape::new(1, 1, 1, 2);
+        let scratch = crate::statistic::decode_scratch_bytes(outer, 2).unwrap();
+        MultiReader {
+            variables: vec![PlannedVariable {
+                data: Arc::new(data),
+                shape: crate::blocks::GridShape::new(1, 48, 1, 2),
+                chunk_shape: outer,
+                statistical_layer: Some((crate::statistic::Layer::default(), 0)),
+                layer_sources: sources,
+                decode_scratch_bytes: scratch,
+                spatial_points: Arc::from([
+                    StatisticalPoint {
+                        byte_offset: 0,
+                        row_start: 0,
+                        row_end: 1,
+                    },
+                    StatisticalPoint {
+                        byte_offset: 4,
+                        row_start: 1,
+                        row_end: 2,
+                    },
+                ]),
+                blocks: crate::blocks::BlockPlan {
+                    tasks: Vec::new(),
+                    shards: Vec::new(),
+                },
+            }],
+            repo_uri: "https://example.test/repo".into(),
+            snapshot_id: "snap".into(),
+            init_index: 0,
+            init_micros: 0,
+            leads: (0..48)
+                .map(|i| crate::coordinates::LeadTimeMatch {
+                    index: i,
+                    seconds: (i as i64) * 3600,
+                })
+                .collect(),
+            spatial: super::super::SpatialPlan {
+                points: vec![
+                    crate::blocks::GridPoint::new(0, 0),
+                    crate::blocks::GridPoint::new(0, 1),
+                ],
+                offsets: Vec::new(),
+                latitude: vec![0.0, 0.0],
+                longitude: vec![-180.0, -179.9],
+                entities: Vec::new(),
+            },
+            row_count: 96,
+            region_ids: Vec::new(),
+            points: Vec::new(),
+            max_decode_work_bytes: scratch,
+            projected_buffer_bytes: scratch,
+            session: None,
+            transport_execution: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_ring_prefetches_lead_25_before_batch_0_releases() {
+        struct TriggerStore {
+            inner: Arc<AsyncMemoryStore>,
+            lead25_seen: Arc<AtomicBool>,
+            lead25_notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncReadableStorageTraits for TriggerStore {
+            async fn get_partial_many<'a>(
+                &'a self,
+                key: &StoreKey,
+                ranges: ByteRangeIterator<'a>,
+            ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
+                if key.as_str() == "wind/c/0/0/25/0/0" {
+                    self.lead25_seen.store(true, Ordering::Release);
+                    self.lead25_notify.notify_waiters();
+                }
+                self.inner.get_partial_many(key, ranges).await
+            }
+
+            async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+                self.inner.size_key(key).await
+            }
+
+            fn supports_get_partial(&self) -> bool {
+                self.inner.supports_get_partial()
+            }
+        }
+
+        let memory = Arc::new(AsyncMemoryStore::new());
+        let lead25_seen = Arc::new(AtomicBool::new(false));
+        let lead25_notify = Arc::new(tokio::sync::Notify::new());
+        let wrapped = Arc::new(TriggerStore {
+            inner: Arc::clone(&memory),
+            lead25_seen: Arc::clone(&lead25_seen),
+            lead25_notify: Arc::clone(&lead25_notify),
+        });
+        let reader = build_48_lead_reader(wrapped, &memory).await;
+        let runtime = crate::runtime::DatabaseRuntime::new().unwrap();
+        let execution = runtime.begin_execution().unwrap();
+        let mut held_batch_0: Option<BudgetLease> = None;
+        let mut received = Vec::new();
+        let seen_flag = Arc::clone(&lead25_seen);
+        let notify = Arc::clone(&lead25_notify);
+
+        let stats: ReadStats = reader
+            .read_windows::<ReaderError, _, _>(&execution, None, |window, lease| {
+                let idx = received.len();
+                received.push(window.values[0][0]);
+                if idx == 0 {
+                    // Hold batch 0's BudgetLease without releasing it.
+                    held_batch_0 = lease;
+                }
+                let wait_for_25 = idx == 1;
+                let seen_flag = Arc::clone(&seen_flag);
+                let notify = Arc::clone(&notify);
+                async move {
+                    if wait_for_25 {
+                        // Block batch 1 emission until lead 25 starts fetching,
+                        // proving there is no 24-lead window barrier.
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        if !seen_flag.load(Ordering::Acquire) {
+                            tokio::time::timeout(std::time::Duration::from_secs(3), notified)
+                                .await
+                                .expect("lead 25 must start before batch 0 releases");
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        assert!(lead25_seen.load(Ordering::Acquire));
+        assert!(held_batch_0.is_some());
+        drop(held_batch_0);
         assert_eq!(
-            plan_window(360, 32 * MIB, |n| Ok(n as u64 * 512)),
-            Ok((24, 32 * MIB + 24 * 512))
+            received,
+            (0..48).map(|i| i as f32).collect::<Vec<_>>()
         );
-        assert_eq!(
-            plan_window(24, 32 * MIB, |n| Ok(n as u64 * MIB)),
-            Ok((16, 48 * MIB))
-        );
-        assert_eq!(
-            plan_window(24, 108 * MIB, |n| Ok(n as u64 * 20 * MIB)),
-            Ok((1, 128 * MIB))
-        );
-        assert!(matches!(
-            plan_window(24, 109 * MIB, |n| Ok(n as u64 * 20 * MIB)),
-            Err(ReaderError::Budget(_))
-        ));
+        assert_eq!(stats.decoded_chunks, 48);
+        assert!(stats.peak_buffer_bytes <= MAX_DECODE_BUFFER_BYTES);
+        drop(execution);
+        std::thread::spawn(move || runtime.shutdown())
+            .join()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_ring_cancels_cleanly_within_sla_across_48_leads() {
+        struct BlockStore {
+            inner: Arc<AsyncMemoryStore>,
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncReadableStorageTraits for BlockStore {
+            async fn get_partial_many<'a>(
+                &'a self,
+                key: &StoreKey,
+                ranges: ByteRangeIterator<'a>,
+            ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
+                if key.as_str().starts_with("wind/c/") {
+                    self.entered.notify_waiters();
+                    self.gate.notified().await;
+                }
+                self.inner.get_partial_many(key, ranges).await
+            }
+
+            async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+                self.inner.size_key(key).await
+            }
+
+            fn supports_get_partial(&self) -> bool {
+                self.inner.supports_get_partial()
+            }
+        }
+
+        let memory = Arc::new(AsyncMemoryStore::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let wrapped = Arc::new(BlockStore {
+            inner: Arc::clone(&memory),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+        });
+        let reader = build_48_lead_reader(wrapped, &memory).await;
+        let runtime = crate::runtime::DatabaseRuntime::new().unwrap();
+        let execution = runtime.begin_execution().unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+
+        let (res, elapsed) = {
+            let entered_wait = entered.notified();
+            tokio::pin!(entered_wait);
+            let read_fut = reader.read_windows::<ReaderError, _, _>(
+                &execution,
+                Some(&cancel_clone),
+                |_w, _l| async { Ok(()) },
+            );
+            tokio::pin!(read_fut);
+
+            tokio::select! {
+                _ = &mut entered_wait => {}
+                _ = &mut read_fut => panic!("read exited before entering fetch barrier"),
+            }
+
+            let t0 = Instant::now();
+            cancel.cancel();
+            let res = tokio::time::timeout(std::time::Duration::from_secs(1), &mut read_fut)
+                .await
+                .expect("cancel must return within 1s");
+            (res, t0.elapsed())
+        };
+        assert!(res.is_err());
+        assert!(elapsed <= std::time::Duration::from_secs(1), "elapsed={elapsed:?}");
+        gate.notify_waiters();
+        drop(execution);
+        assert_eq!(runtime.activity_counts(), (0, 0, 0));
+        std::thread::spawn(move || runtime.shutdown())
+            .join()
+            .unwrap()
+            .unwrap();
     }
 }

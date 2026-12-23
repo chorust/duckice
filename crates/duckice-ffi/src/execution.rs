@@ -552,16 +552,6 @@ impl ScanProducer {
         self.inner.enqueue(owned)
     }
 
-    /// Wait until both queued and borrowed batches have been released. The
-    /// producer is the only submitter, so no new batches can occupy the slots.
-    pub(crate) async fn wait_for_batch_release(&self) -> Result<(), ScanError> {
-        let mut permits = [const { None }; MAX_BUFFERED_BATCHES];
-        for permit in &mut permits {
-            *permit = Some(self.inner.acquire_batch_permit().await?);
-        }
-        Ok(())
-    }
-
     pub(crate) fn finish(&self) {
         self.inner.finish();
     }
@@ -1305,48 +1295,55 @@ mod tests {
     }
 
     #[test]
-    fn window_backpressure_waits_for_borrowed_and_queued_batches() {
+    fn budget_lease_attached_to_batch_releases_only_on_release_batch() {
         for cancel in [false, true] {
             let database = Arc::new(DatabaseRuntime::new().expect("database runtime"));
             let scan = new_scan(&database);
+            let tracker = duckice_core::reader::BudgetTracker::new(1024);
+            let lease_a = tracker.try_reserve(400).expect("lease a");
+            let lease_b = tracker.try_reserve(300).expect("lease b");
+            let tracker_for_prod = Arc::clone(&tracker);
             let (filled_tx, filled_rx) = mpsc::channel();
-            let (advanced_tx, advanced_rx) = mpsc::channel();
             start_with_producer(&scan, move |producer| async move {
-                submit(&producer, 1).await?;
-                submit(&producer, 2).await?;
-                filled_tx.send(()).expect("first window queued");
-                producer.wait_for_batch_release().await?;
-                advanced_tx.send(()).expect("next window can start");
-                submit(&producer, 3).await
+                let l1 = lease_a.clone();
+                producer
+                    .submit_batch_with(move || {
+                        let _keep = l1;
+                        let (b, mut s) = int_batch(1);
+                        s = Box::new((s, lease_a));
+                        unsafe { BatchInput::new(b, s) }
+                    })
+                    .await?;
+                let l2 = lease_b.clone();
+                producer
+                    .submit_batch_with(move || {
+                        let _keep = l2;
+                        let (b, mut s) = int_batch(2);
+                        s = Box::new((s, lease_b));
+                        unsafe { BatchInput::new(b, s) }
+                    })
+                    .await?;
+                filled_tx.send(tracker_for_prod.used()).expect("filled");
+                Ok(())
             })
             .expect("start producer");
-            filled_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            let NextEvent::Batch(first) = scan.wait_next(0) else {
-                panic!("expected the first batch");
+            assert_eq!(filled_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 700);
+            let NextEvent::Batch(first) = scan.wait_next(1000) else {
+                panic!("expected first batch");
             };
+            assert_eq!(tracker.used(), 700);
             scan.release_batch(first);
-            let NextEvent::Batch(second) = scan.wait_next(0) else {
-                panic!("expected the second batch");
+            assert_eq!(tracker.used(), 300);
+            let NextEvent::Batch(second) = scan.wait_next(1000) else {
+                panic!("expected second batch");
             };
-            assert_eq!(
-                advanced_rx.recv_timeout(Duration::from_millis(40)),
-                Err(mpsc::RecvTimeoutError::Timeout),
-                "the borrowed second batch still pins the first window"
-            );
+            assert_eq!(tracker.used(), 300);
             if cancel {
                 scan.cancel();
                 wait_for_activity(&database, (1, 0, 0));
-                assert_eq!(advanced_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-                scan.release_batch(second);
-            } else {
-                scan.release_batch(second);
-                advanced_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                let NextEvent::Batch(third) = scan.wait_next(1000) else {
-                    panic!("expected the next window's first batch");
-                };
-                assert_eq!(batch_value(third), 3);
-                scan.release_batch(third);
             }
+            scan.release_batch(second);
+            assert_eq!(tracker.used(), 0);
             scan.close();
             drop(scan);
             database.shutdown().expect("shutdown");

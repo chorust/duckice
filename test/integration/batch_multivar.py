@@ -330,6 +330,79 @@ def verify_statistics(path: Path, init: str) -> None:
                 "p10,-1.0,83.0", "p10,0.0,78.0", "p10,1.0,79.0"], str(rows))
 
 
+def verify_statistics_48_lead_streaming(path: Path, init: str) -> None:
+    """Verify early-LIMIT and mid-stream interrupt SLAs across 48 statistical leads."""
+    snapshot, data_keys = build_statistic_repository(path, case="stream_48")
+    objects = {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+    with HttpsServer(objects) as server:
+        os.environ["ICECHUNK_TLS_CA_FILE"] = str(server.ca_certificate_path)
+        import duckdb  # type: ignore
+
+        sql = (
+            "SELECT lead_time_sec, value FROM read_icechunk("
+            f"'{server.base_url}/objects', snapshot_id := '{snapshot}', "
+            f"variable := 'wind_speed_100m', statistic := 'mean', init_time := {init}, "
+            "lead_hours := 48, latitude := 0, longitude := -110)"
+        )
+        conn = duckdb.connect(":memory:", config={"allow_unsigned_extensions": "true"})
+        conn.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;")
+        conn.execute(f"LOAD '{os.path.abspath(EXT)}'")
+
+        # 1. Early LIMIT 1 returns first lead cleanly and leaves connection healthy.
+        t0 = time.monotonic()
+        first = conn.execute(f"{sql} LIMIT 1").fetchall()
+        check("48-lead early LIMIT 1 returns lead 3600s promptly",
+              len(first) == 1 and first[0][0] == 3600 and time.monotonic() - t0 < 5.0,
+              str(first))
+        check("connection reusable after 48-lead early LIMIT 1",
+              conn.execute("SELECT 1").fetchone() == (1,))
+
+        # 2. Interrupt mid-stream on a held statistical layer GET.
+        sample_path = next(
+            (log.path for log in server.logs if log.method == "GET" and log.object_name in data_keys),
+            None,
+        )
+        check("48-lead query contacted a variable layer", sample_path is not None)
+        server.reset_logs()
+        barrier = server.hold_next_request(sample_path)
+        outcome = []
+
+        def blocked_read():
+            try:
+                outcome.append(conn.execute(sql).fetchall())
+            except duckdb.Error as error:
+                outcome.append(str(error))
+
+        worker = threading.Thread(target=blocked_read, daemon=True)
+        worker.start()
+        try:
+            entered = barrier.wait_until_entered(5)
+            check("48-lead stream reached the cancellation barrier", entered,
+                  f"expected={sample_path} outcome={outcome}")
+            start = time.monotonic()
+            conn.interrupt()
+            worker.join(timeout=1.0)
+            elapsed = time.monotonic() - start
+            check("48-lead stream cancels within 1s", not worker.is_alive() and elapsed <= 1.0,
+                  f"elapsed={elapsed:.3f}s")
+            check("48-lead cancelled stream reports interruption",
+                  bool(outcome) and isinstance(outcome[0], str)
+                  and any(word in outcome[0].lower() for word in ("interrupt", "cancel")),
+                  str(outcome))
+            count_at_cancel = len(server.logs)
+            time.sleep(0.2)
+            check("no queued requests start after 48-lead cancel",
+                  len(server.logs) == count_at_cancel,
+                  f"before={count_at_cancel} after={len(server.logs)}")
+        finally:
+            barrier.release()
+            if worker.is_alive():
+                conn.interrupt()
+                worker.join(timeout=5)
+        check("connection reusable after 48-lead cancel",
+              conn.execute("SELECT 1").fetchone() == (1,))
+
+
 def verify_statistic_edge_cases(path: Path, init: str) -> None:
     for case in ("missing_statistic", "oversized_layer", "descending"):
         repo = path / case
@@ -556,6 +629,7 @@ def main() -> int:
 
     verify_budget(temp / "budget", init)
     verify_statistics(temp / "statistics", init)
+    verify_statistics_48_lead_streaming(temp / "statistics-48", init)
     verify_statistic_edge_cases(temp / "statistic-edge-cases", init)
     print("[RESULT] batch_multivar PASSED")
     return 0

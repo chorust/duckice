@@ -83,10 +83,12 @@ def build_statistic_repository(path: Path, *, case: str = "standard") -> tuple[s
     longitudes = [0, 1, 179, 180, 250, 359]
     if case == "descending":
         longitudes.reverse()
-    _write_coordinates(group, np, b8, INIT_TIMES[:1], [3600, 7200], [-1, 0, 1],
+    missing_coordinate = case == "missing_statistic"
+    lead_count = 48 if case == "stream_48" else 2
+    leads = [3600 * (i + 1) for i in range(lead_count)]
+    _write_coordinates(group, np, b8, INIT_TIMES[:1], leads, [-1, 0, 1],
                        longitudes, spatial=("y", "x"))
     zstd = [zarr.codecs.ZstdCodec(level=0, checksum=False)]
-    missing_coordinate = case == "missing_statistic"
     label_count = 1 if missing_coordinate else 3
     labels = group.create_array("statistic", shape=(label_count,), chunks=(2,), dtype="str",
                                 dimension_names=("statistic",), attributes={"units": "1"}, compressors=zstd,
@@ -94,7 +96,7 @@ def build_statistic_repository(path: Path, *, case: str = "standard") -> tuple[s
     if not missing_coordinate:
         labels[:] = np.asarray(["p90", "mean", "p10"])
     coordinates = _chunk_keys(storage)
-    shape = (1, label_count, 2, 3, 6)
+    shape = (1, label_count, lead_count, 3, 6)
     values = np.arange(math.prod(shape), dtype="float32").reshape(shape)
     values[0, 0, 1, 1, 4] = np.nan
     if case == "descending":

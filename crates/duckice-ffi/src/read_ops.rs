@@ -114,6 +114,7 @@ impl OutputLayout {
 #[allow(dead_code)] // fields stay alive for the lifetime of the borrowed DuckIceBatch
 struct Store {
     result: Arc<ColumnarResult>,
+    budget_lease: Option<duckice_core::reader::BudgetLease>,
     repo: (Vec<u8>, Vec<u64>),
     snap: (Vec<u8>, Vec<u64>),
     var: (Vec<u8>, Vec<u64>),
@@ -132,6 +133,7 @@ unsafe impl Send for Store {}
 
 fn columnar_batch(
     result: Arc<ColumnarResult>,
+    budget_lease: Option<duckice_core::reader::BudgetLease>,
     start: usize,
     end: usize,
     layout: OutputLayout,
@@ -291,6 +293,7 @@ fn columnar_batch(
     let column_count = columns.len() as u64;
     let store = Box::new(Store {
         result,
+        budget_lease,
         repo,
         snap,
         var,
@@ -511,8 +514,8 @@ struct RegionSelection {
 async fn submit_window(
     producer: &crate::execution::ScanProducer,
     result: ColumnarResult,
+    budget_lease: Option<duckice_core::reader::BudgetLease>,
     layout: OutputLayout,
-    has_next: bool,
 ) -> Result<(), ScanError> {
     let total = result.row_count;
     let result = Arc::new(result);
@@ -520,16 +523,11 @@ async fn submit_window(
     while start < total {
         let end = (start + BATCH_ROWS).min(total);
         let shared = Arc::clone(&result);
+        let lease = budget_lease.clone();
         producer
-            .submit_batch_with(|| columnar_batch(shared, start, end, layout))
+            .submit_batch_with(|| columnar_batch(shared, lease, start, end, layout))
             .await?;
         start = end;
-    }
-    drop(result);
-    if has_next {
-        // Either batch slot can still pin the entire window. Reuse the
-        // reader's buffer budget only after both have been released.
-        producer.wait_for_batch_release().await?;
     }
     Ok(())
 }
@@ -701,8 +699,8 @@ pub(crate) fn start_read(
         drop(axes);
         let cancel_token = execution.cancellation_token();
         let mut stats = reader
-            .read_windows(&runtime_execution, Some(&cancel_token), |window, has_next| {
-                submit_window(&producer, window, spec.layout, has_next)
+            .read_windows(&runtime_execution, Some(&cancel_token), |window, lease| {
+                submit_window(&producer, window, lease, spec.layout)
             })
             .await?;
         stats.dispatched_requests = execution.last_dispatch_sequence();
@@ -813,7 +811,7 @@ mod tests {
             (OP_POINTS, &point[..]),
         ] {
             let layout = OutputLayout::from_request(op, false);
-            let single = columnar_batch(Arc::clone(&single_result), 0, 10, layout);
+            let single = columnar_batch(Arc::clone(&single_result), None, 0, 10, layout);
             let single_cols = assert_layout(&single, 10, &[&single_base[..], entity_columns].concat());
             for idx in [0usize, 1, 2, 3, 4] {
                 assert_eq!(single_cols[idx].flags, COLUMN_FLAG_CONSTANT);
@@ -823,7 +821,7 @@ mod tests {
             assert_eq!(single_cols[5].flags, 0);
 
             let layout = OutputLayout::from_request(op, true);
-            let wide = columnar_batch(Arc::clone(&result), 8, 10, layout);
+            let wide = columnar_batch(Arc::clone(&result), None, 8, 10, layout);
             let columns = assert_layout(
                 &wide,
                 2,

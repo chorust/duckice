@@ -61,7 +61,7 @@ C++ 持有 DuckDB 客户端上下文与输出向量。通过窄 C ABI 传递长�
 
 ## 执行预算与取消验收
 
-每个数据库实例共享一个受限 Tokio runtime，最多 8 个实际网络请求并发许可，包含依赖内部拆分和重试。目录并发最多 4。每执行至多 2 个解码任务、2 批输出，掩膜和任务表合计 64 MiB，变量解码与缓冲合计 128 MiB。另按 [几何输入预算](contracts/sql-interface.md#几何输入预算) 预检。分配前检查，超限拒绝调度并报 resource。统计预报的任务表预算包含各变量的压缩层大小表。流式读取每窗最多 24 个时效，还受结果字节预算约束。下一窗在当前窗的输出批次全部释放后开始读取。
+每个数据库实例共享一个受限 Tokio runtime（`worker_threads = available_parallelism().clamp(2, 4)`），最多 8 个实际网络请求并发许可，包含依赖内部拆分和重试。目录并发最多 4。GFS 四维路径每执行至多 2 个解码任务（`MAX_DECODE_TASKS = 2`）；WN3 统计层流式解码使用独立信号量（`available_parallelism().clamp(2, 8)`），且 `max_blocking_threads = max_streaming_decode_tasks + 4`，确保 DNS、清单和区域成员计算不会被 Zstd 解码饿死。每执行至多 2 批输出，掩膜和任务表合计 64 MiB，变量解码与缓冲合计 128 MiB。另按 [几何输入预算](contracts/sql-interface.md#几何输入预算) 预检。分配前检查，超限拒绝调度并报 resource。统计预报的任务表预算包含各变量的压缩层元数据表。统计预报按时效顺序连续流式输出（无 24 时效窗屏障），每批结果通过 `BudgetLease` 绑定 128 MiB 预算并在 `duckice_release_batch` 释放时立即归还，允许在批次 0 尚未释放时继续预取后续时效。
 
 单次请求总超时 30 秒，目录请求总超时 10 秒，均包含连接至响应体读取结束。每次执行默认总截止 5 分钟，读取函数支持 [按查询设置执行超时](../002-batch-points-multivariable/contracts/sql-interface.md#执行超时)。测量模式关闭全部重试。内存预算不等于进程 RSS 上限。
 

@@ -11,8 +11,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use zarrs::array::{Array, CodecOptions};
 use zarrs::storage::AsyncReadableStorageTraits;
@@ -21,7 +23,7 @@ use zarrs_chunk_grid::ArraySubset;
 use crate::array::{ArrayShape, DataArray, LayoutError};
 use crate::blocks::{
     chunks_per_shard, minimum_block_point_bytes, plan_blocks_with_budget, table_bytes, BlockError,
-    BlockPlan, BlockSelection, GridPoint, GridShape, PointSlot,
+    BlockPlan, BlockSelection, GridPoint, GridShape,
 };
 use crate::coordinates::{
     matching_lead_times, select_init_time, validate_latitude, validate_longitude, Axis, BBox,
@@ -175,6 +177,116 @@ pub struct ColumnarResult {
     pub validities: Vec<Vec<u8>>,
 }
 
+/// Precomputed chunk byte offset and output row range for O(1) scatter
+/// during statistical layer decode (eliminates per-point binary search).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StatisticalPoint {
+    pub(crate) byte_offset: usize,
+    pub(crate) row_start: u32,
+    pub(crate) row_end: u32,
+}
+
+/// Shared execution-scoped byte budget with async release notifications so
+/// `duckice_release_batch` immediately unblocks the streaming ring.
+#[derive(Debug)]
+pub struct BudgetTracker {
+    used: AtomicU64,
+    peak: AtomicU64,
+    limit: u64,
+    notify: Notify,
+}
+
+impl BudgetTracker {
+    pub fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            limit,
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<BudgetLease> {
+        self.reserve_raw(bytes)?;
+        Some(BudgetLease {
+            inner: Arc::new(BudgetLeaseInner {
+                tracker: Arc::clone(self),
+                bytes: AtomicU64::new(bytes),
+            }),
+        })
+    }
+
+    fn reserve_raw(&self, bytes: u64) -> Option<()> {
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > self.limit {
+                return None;
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.peak.fetch_max(next, Ordering::AcqRel);
+                    return Some(());
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        if bytes > 0 {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub fn peak(&self) -> u64 {
+        self.peak.load(Ordering::Acquire)
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+/// Cloneable lease keeping its reserved bytes charged until the last clone
+/// (for example across DuckDB batches referencing one window) is dropped.
+#[derive(Clone, Debug)]
+pub struct BudgetLease {
+    inner: Arc<BudgetLeaseInner>,
+}
+
+impl BudgetLease {
+    pub fn try_add(&self, extra: u64) -> Result<(), ReaderError> {
+        if self.inner.tracker.reserve_raw(extra).is_none() {
+            return Err(ReaderError::Budget(
+                "zstd window exceeds decode buffer budget".into(),
+            ));
+        }
+        self.inner.bytes.fetch_add(extra, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct BudgetLeaseInner {
+    tracker: Arc<BudgetTracker>,
+    bytes: AtomicU64,
+}
+
+impl Drop for BudgetLeaseInner {
+    fn drop(&mut self) {
+        self.tracker.release(self.bytes.load(Ordering::Acquire));
+    }
+}
+
 struct PlannedVariable<S>
 where
     S: AsyncReadableStorageTraits + 'static,
@@ -185,7 +297,7 @@ where
     statistical_layer: Option<(crate::statistic::Layer, u64)>,
     layer_sources: Vec<crate::statistic::LayerSource>,
     decode_scratch_bytes: u64,
-    spatial_points: Arc<[PointSlot]>,
+    spatial_points: Arc<[StatisticalPoint]>,
     blocks: BlockPlan,
 }
 
@@ -400,7 +512,6 @@ where
     row_count: usize,
     region_ids: Vec<String>,
     points: Vec<PointMeta>,
-    window_leads: usize,
     max_decode_work_bytes: u64,
     projected_buffer_bytes: u64,
     session: Option<Arc<icechunk::session::Session>>,
@@ -714,8 +825,9 @@ where
                 }
                 // Statistical layers have one global spatial chunk `[1, 1, y, x]`,
                 // so planning one lead yields the canonical chunk-ordered point slots
-                // without duplicating them across every lead.
-                let spatial_points: Arc<[PointSlot]> = if row_count == 0 {
+                // without duplicating them across every lead. Precompute byte offsets
+                // and output row ranges once for O(1) scatter during decode.
+                let spatial_points: Arc<[StatisticalPoint]> = if row_count == 0 {
                     Arc::from([])
                 } else {
                     let single_lead = [lead_indices[0]];
@@ -731,12 +843,40 @@ where
                         &mut remaining_task_budget,
                     )?;
                     debug_assert_eq!(single_plan.tasks.len(), 1);
-                    single_plan
+                    let stride_lon = outer.longitude;
+                    let pts: Vec<StatisticalPoint> = single_plan
                         .tasks
                         .into_iter()
                         .next()
-                        .map(|task| Arc::from(task.points))
-                        .unwrap_or_else(|| Arc::from([]))
+                        .map(|task| {
+                            task.points
+                                .into_iter()
+                                .map(|pt| {
+                                    let byte_offset =
+                                        (pt.local_lat * stride_lon + pt.local_lon) as usize * 4;
+                                    let range = spatial.point_rows(pt.source).ok_or(
+                                        BlockError::PointOutOfRange {
+                                            point: pt.source,
+                                            shape,
+                                        },
+                                    )?;
+                                    let row_start = u32::try_from(range.start).map_err(|_| {
+                                        ReaderError::Budget("row offset overflow".into())
+                                    })?;
+                                    let row_end = u32::try_from(range.end).map_err(|_| {
+                                        ReaderError::Budget("row offset overflow".into())
+                                    })?;
+                                    Ok::<_, ReaderError>(StatisticalPoint {
+                                        byte_offset,
+                                        row_start,
+                                        row_end,
+                                    })
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    Arc::from(pts)
                 };
                 planned_vars.push(PlannedVariable {
                     data: Arc::new(data),
@@ -798,14 +938,26 @@ where
             }
         }
 
-        let window_leads = if stream_statistical {
-            let (leads_per_window, window_peak) =
-                statistical::plan_window(active_leads, max_decode_work_bytes, estimate_for_leads)?;
-            projected_buffer_bytes = window_peak;
-            leads_per_window
-        } else {
-            active_leads
-        };
+        if stream_statistical {
+            let layout = ResultLayout {
+                row_count,
+                repo_uri: &repo_uri,
+                snapshot_id: &snapshot_id,
+                region_ids,
+                points,
+            };
+            let overhead = layout.estimate_overhead(
+                var_meta
+                    .iter()
+                    .map(|(name, units)| (name.as_str(), units.as_deref())),
+                &spatial.entities,
+            )?;
+            let one_lead = layout.estimate_per_lead(rows_per_lead, variable_count, &spatial.entities)?;
+            let min_result = overhead
+                .checked_add(one_lead)
+                .ok_or_else(|| ReaderError::Budget("result buffer size overflow".into()))?;
+            projected_buffer_bytes = check_decode_budget(min_result, max_decode_work_bytes)?;
+        }
 
         Ok(Self {
             variables: planned_vars,
@@ -818,7 +970,6 @@ where
             row_count,
             region_ids: region_ids.to_vec(),
             points: points.to_vec(),
-            window_leads,
             max_decode_work_bytes,
             projected_buffer_bytes,
             session: Some(repo.session()),
@@ -940,10 +1091,10 @@ where
         })
     }
 
-    /// Stream statistical forecasts in windows of up to 24 lead times. The
-    /// sink receives whether another window follows. When it does, the sink
-    /// must release the current buffers before returning so the next window can
-    /// reuse the budget. Native four-dimensional scans emit once.
+    /// Stream statistical forecasts continuously in lead order with no
+    /// 24-lead barrier. Each emitted lead carries a `BudgetLease` charged
+    /// against the 128 MiB budget until DuckDB releases its last batch.
+    /// Native four-dimensional scans emit once with `lease = None`.
     pub async fn read_windows<E, F, Fut>(
         &self,
         execution: &Execution,
@@ -952,7 +1103,7 @@ where
     ) -> Result<ReadStats, E>
     where
         E: From<ReaderError>,
-        F: FnMut(ColumnarResult, bool) -> Fut,
+        F: FnMut(ColumnarResult, Option<BudgetLease>) -> Fut,
         Fut: Future<Output = Result<(), E>>,
     {
         if self.row_count == 0 {
@@ -964,34 +1115,12 @@ where
         if !self.is_statistical() {
             let (result, stats) = self.read_all(execution).await?;
             if result.row_count > 0 {
-                emit(result, false).await?;
+                emit(result, None).await?;
             }
             return Ok(stats);
         }
-        let mut stats = ReadStats {
-            peak_buffer_bytes: self.projected_buffer_bytes,
-            ..ReadStats::default()
-        };
-        let step = self.window_leads.max(1);
-        let mut start = 0;
-        while start < self.leads.len() {
-            let end = (start + step).min(self.leads.len());
-            let window_result_bytes = self.estimate_window_bytes(end - start)?;
-            let window = self
-                .read_statistical_window(
-                    start..end,
-                    window_result_bytes,
-                    execution,
-                    cancel_token,
-                    &mut stats,
-                )
-                .await?;
-            if window.row_count > 0 {
-                emit(window, end < self.leads.len()).await?;
-            }
-            start = end;
-        }
-        Ok(stats)
+        self.read_statistical_stream(execution, cancel_token, emit)
+            .await
     }
 
     /// Decode every planned chunk of every variable once into dense columnar
@@ -1157,18 +1286,13 @@ struct ResultLayout<'a> {
 }
 
 impl ResultLayout<'_> {
-    fn estimate<'a>(
+    fn estimate_overhead<'a>(
         &self,
         mut variables: impl ExactSizeIterator<Item = (&'a str, Option<&'a str>)>,
         entities: &[u32],
     ) -> Result<u64, ReaderError> {
         let overflow = || ReaderError::Budget("result buffer size overflow".into());
         let variable_count = variables.len() as u64;
-        let value_bytes = (self.row_count as u64)
-            .checked_mul(size_of::<f32>() as u64)
-            .and_then(|bytes| bytes.checked_add(self.row_count.div_ceil(8) as u64))
-            .and_then(|bytes| bytes.checked_mul(variable_count))
-            .ok_or_else(overflow)?;
         let text_bytes = |t: &str| t.len() as u64;
         let header_bytes = text_bytes(self.repo_uri)
             .checked_add(text_bytes(self.snapshot_id))
@@ -1212,14 +1336,7 @@ impl ResultLayout<'_> {
         if self.row_count == 0 {
             return Ok(fixed_bytes);
         }
-        // Constant columns (`repo_uri`, `snapshot_id`, `variable`, `units`,
-        // `init_time`) are emitted once per batch via DuckDB ConstantVector,
-        // so only per-row numeric columns and bounded batch staging scale here.
         let attributed = !entities.is_empty();
-        let row_bytes = 32u64 + if attributed { 4 } else { 0 };
-        let columnar_bytes = (self.row_count as u64)
-            .checked_mul(row_bytes)
-            .ok_or_else(overflow)?;
         let staged_rows = (self.row_count as u64)
             .min((crate::runtime::MAX_BUFFERED_BATCHES as u64) * 4096);
         let requested_coord_bytes = if self.points.is_empty() { 0u64 } else { 16 };
@@ -1244,11 +1361,44 @@ impl ResultLayout<'_> {
             .and_then(|per_row| per_row.checked_mul(staged_rows))
             .ok_or_else(overflow)?;
         fixed_bytes
-            .checked_add(columnar_bytes)
-            .and_then(|bytes| bytes.checked_add(batch_staging_bytes))
-            .and_then(|bytes| bytes.checked_add(value_bytes))
+            .checked_add(batch_staging_bytes)
             .and_then(|bytes| bytes.checked_add(4096))
             .ok_or_else(overflow)
+    }
+
+    fn estimate_per_lead(
+        &self,
+        rows_per_lead: usize,
+        variable_count: usize,
+        entities: &[u32],
+    ) -> Result<u64, ReaderError> {
+        let overflow = || ReaderError::Budget("result buffer size overflow".into());
+        let attributed = !entities.is_empty();
+        let row_bytes = 32u64 + if attributed { 4 } else { 0 };
+        let columnar_bytes = (rows_per_lead as u64)
+            .checked_mul(row_bytes)
+            .ok_or_else(overflow)?;
+        let value_bytes = (rows_per_lead as u64)
+            .checked_mul(size_of::<f32>() as u64)
+            .and_then(|bytes| bytes.checked_add(rows_per_lead.div_ceil(8) as u64))
+            .and_then(|bytes| bytes.checked_mul(variable_count as u64))
+            .ok_or_else(overflow)?;
+        columnar_bytes.checked_add(value_bytes).ok_or_else(overflow)
+    }
+
+    fn estimate<'a>(
+        &self,
+        mut variables: impl ExactSizeIterator<Item = (&'a str, Option<&'a str>)>,
+        entities: &[u32],
+    ) -> Result<u64, ReaderError> {
+        let overflow = || ReaderError::Budget("result buffer size overflow".into());
+        let variable_count = variables.len();
+        let overhead = self.estimate_overhead(variables.by_ref(), entities)?;
+        if self.row_count == 0 {
+            return Ok(overhead);
+        }
+        let body = self.estimate_per_lead(self.row_count, variable_count, entities)?;
+        overhead.checked_add(body).ok_or_else(overflow)
     }
 }
 
@@ -1727,16 +1877,16 @@ mod tests {
         let outer = GridShape::new(1, 1, 1, 2);
         let layer = data.layer.unwrap();
         let scratch = crate::statistic::decode_scratch_bytes(outer, 2).unwrap();
-        let spatial_points: Arc<[PointSlot]> = Arc::from([
-            PointSlot {
-                source: GridPoint::new(0, 0),
-                local_lat: 0,
-                local_lon: 0,
+        let spatial_points: Arc<[StatisticalPoint]> = Arc::from([
+            StatisticalPoint {
+                byte_offset: 0,
+                row_start: 0,
+                row_end: 1,
             },
-            PointSlot {
-                source: GridPoint::new(0, 1),
-                local_lat: 0,
-                local_lon: 1,
+            StatisticalPoint {
+                byte_offset: 4,
+                row_start: 1,
+                row_end: 2,
             },
         ]);
         let reader = MultiReader {
@@ -1781,7 +1931,6 @@ mod tests {
             row_count: 6,
             region_ids: Vec::new(),
             points: Vec::new(),
-            window_leads: 2,
             max_decode_work_bytes: scratch,
             projected_buffer_bytes: scratch,
             session: None,
@@ -1791,28 +1940,29 @@ mod tests {
         let execution = runtime.begin_execution().unwrap();
         let mut windows = 0;
         let stats: ReadStats = reader
-            .read_windows::<ReaderError, _, _>(&execution, None, |window, has_next| {
-                assert_eq!(has_next, windows == 0);
+            .read_windows::<ReaderError, _, _>(&execution, None, |window, lease| {
+                assert!(lease.is_some());
+                assert_eq!(window.row_count, 2);
                 match windows {
                     0 => {
-                        assert_eq!(window.row_count, 4);
                         assert_eq!(window.values[0][0], 11.0);
                         assert_eq!(window.values[0][1], 13.0);
-                        assert!(window.values[0][2].is_nan());
-                        assert_eq!(window.values[0][3], 15.0);
                     }
                     1 => {
-                        assert_eq!(window.row_count, 2);
+                        assert!(window.values[0][0].is_nan());
+                        assert_eq!(window.values[0][1], 15.0);
+                    }
+                    2 => {
                         assert!(window.values[0].iter().all(|value| value.is_nan()));
                     }
-                    _ => panic!("unexpected third window"),
+                    _ => panic!("unexpected fourth lead"),
                 }
                 windows += 1;
                 async { Ok(()) }
             })
             .await
             .unwrap();
-        assert_eq!(windows, 2);
+        assert_eq!(windows, 3);
         assert_eq!(stats.decoded_chunks, 3);
         assert_eq!(stats.fetched_bytes, expected_bytes);
         drop(execution);

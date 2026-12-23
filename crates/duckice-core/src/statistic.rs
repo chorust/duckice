@@ -14,8 +14,8 @@ use zarrs::storage::{AsyncReadableStorageTraits, StoreKey};
 use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, ResetDirective};
 
 use crate::array::{decode_fill_value, open_coordinate, ArrayShape, LayoutError};
-use crate::blocks::{GridShape, PointSlot};
-use crate::reader::{ReaderError, MAX_DECODE_BUFFER_BYTES};
+use crate::blocks::GridShape;
+use crate::reader::{ReaderError, StatisticalPoint, MAX_DECODE_BUFFER_BYTES};
 use crate::runtime::Execution;
 use crate::session::{redact, SessionError};
 
@@ -324,7 +324,6 @@ impl ReusableZstdDecoder {
             layer,
             expected_decoded_len,
             expected_encoded_len,
-            stride_lon: shape.longitude,
             carry_len: 0,
             emitted_bytes: 0,
             consumed_bytes: 0,
@@ -342,7 +341,7 @@ impl ReusableZstdDecoder {
         state: &mut LayerStreamState,
         name: &str,
         input: &[u8],
-        points: &[PointSlot],
+        points: &[StatisticalPoint],
         execution: &Execution,
         is_cancelled: &impl Fn() -> bool,
         on_large_window: &mut impl FnMut() -> Result<(), ReaderError>,
@@ -423,11 +422,10 @@ impl ReusableZstdDecoder {
                 let end = start + complete;
                 while state.next_point_idx < points.len() {
                     let pt = &points[state.next_point_idx];
-                    let position = (pt.local_lat * state.stride_lon + pt.local_lon) as usize * 4;
-                    if position >= end {
+                    if pt.byte_offset >= end {
                         break;
                     }
-                    let i = position - start;
+                    let i = pt.byte_offset - start;
                     let raw = f32::from_le_bytes(self.out_buf[i..i + 4].try_into().unwrap());
                     let val = if state.layer.scale == 1.0 && state.layer.offset == 0.0 {
                         raw
@@ -489,7 +487,7 @@ impl ReusableZstdDecoder {
         name: &str,
         encoded: &[u8],
         shape: GridShape,
-        points: &[PointSlot],
+        points: &[StatisticalPoint],
         execution: &Execution,
         is_cancelled: &impl Fn() -> bool,
         on_large_window: &mut impl FnMut() -> Result<(), ReaderError>,
@@ -557,7 +555,6 @@ pub(crate) struct LayerStreamState {
     layer: Layer,
     expected_decoded_len: usize,
     expected_encoded_len: Option<u64>,
-    stride_lon: u64,
     carry_len: usize,
     emitted_bytes: usize,
     consumed_bytes: u64,
