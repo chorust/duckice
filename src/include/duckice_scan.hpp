@@ -61,6 +61,17 @@ inline void AbiFreeError(DuckIceError *error) {
 	duckice_free_error(error);
 }
 
+struct CacheStatsPair {
+	DuckIceCacheStats meta{};
+	DuckIceCacheStats tiles{};
+};
+
+// Populate live cache settings from DuckDB options onto `req`.
+// `cache_dir_storage` must outlive `runtime.Start(req)`.
+void ApplyLiveCacheOptions(duckdb::ClientContext &context, DuckIceRequest &req, std::string &cache_dir_storage);
+void ReadLiveCacheOptions(duckdb::ClientContext &context, uint64_t &meta_cache_bytes, std::string &cache_dir,
+                          uint64_t &cache_max_bytes);
+
 // One Rust runtime per DuckDB DatabaseInstance. The handle is attached to the
 // database so every connection in the instance shares the bounded runtime.
 class RuntimeHandle {
@@ -70,6 +81,8 @@ public:
 	// Copies `request` and starts a scan; throws the mapped exception on a
 	// synchronous failure.
 	DuckIceScan *Start(const DuckIceRequest &request);
+	CacheStatsPair GetCacheStats(const std::string &cache_dir, uint64_t cache_max_bytes, uint64_t meta_cache_bytes);
+	void ClearCache(const std::string &cache_dir);
 	void Shutdown();
 
 private:

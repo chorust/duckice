@@ -12,7 +12,7 @@
 |---|---|
 | 类型和平台 | 只读 DuckDB 原生扩展，首测 v1.5.5 / linux_arm64。按宿主版本和平台分别构建 |
 | 语言和依赖 | C++17 表函数适配层、Rust 2021 staticlib 与独立读取库。目标 Rust 1.100.0、GEOS 3.14.1、Icechunk 2.4.2 和 zarrs 0.23.14。具体依赖与备用路线见[研究](research.md) |
-| 存储与事务 | 只读 Icechunk v2 原生数组，每个查询执行固定一份快照。无持久化缓存。用户通过 DuckDB COPY 导出 |
+| 存储与事务 | 只读 Icechunk v2 原生数组，每个查询执行固定一份快照。默认无持久化磁盘缓存；支持可选有界本地 `.ditl` v1 空间分块 LRU 缓存（`duckice_cache_dir = ''` 默认关闭）与每实例有界 32 MiB 不可变内存元数据缓存（`duckice_meta_cache_bytes`，`0` 可关闭）。用户通过 DuckDB COPY 导出 |
 | 范围 | 单个 float32 变量、单个 UTC 起报、非负整数小时闭区间、一维规则经纬度。每次 1–4096 个有效区域或单点或矩形 |
 | 测试 | Cargo 单元测试、DuckDB SQLLogicTest、独立 HTTPS 夹具、CLI 集成、Spatial 空间对照、Python 联网基准 |
 | 性能目标 | 冷启动禁重试时完全重叠双区的变量字节不增加，空区变量字节为零。小窗口验证 Range，无整片回退。并发与资源初值见[执行预算](#执行预算与取消验收) |

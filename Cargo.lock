@@ -513,8 +513,10 @@ name = "duckice-core"
 version = "0.3.2"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
+ "crc32c",
  "geos",
  "http",
  "http-body-util",
@@ -522,7 +524,9 @@ dependencies = [
  "icechunk",
  "icechunk-arrow-object-store",
  "icechunk-types",
+ "libc",
  "object_store",
+ "quick_cache 0.7.0",
  "reqwest",
  "serde",
  "serde_json",

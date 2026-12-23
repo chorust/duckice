@@ -334,6 +334,71 @@ DuckIceScan *RuntimeHandle::Start(const DuckIceRequest &request) {
 	return scan;
 }
 
+void ReadLiveCacheOptions(ClientContext &context, uint64_t &meta_cache_bytes, std::string &cache_dir,
+                          uint64_t &cache_max_bytes) {
+	meta_cache_bytes = 33554432ULL;
+	cache_dir.clear();
+	cache_max_bytes = 2147483648ULL;
+	Value v;
+	if (context.TryGetCurrentSetting("duckice_meta_cache_bytes", v) && !v.IsNull()) {
+		meta_cache_bytes = UBigIntValue::Get(v.DefaultCastAs(LogicalType::UBIGINT));
+		if (meta_cache_bytes > 268435456ULL) {
+			throw OutOfRangeException("DuckIce: duckice_meta_cache_bytes exceeds the maximum of 268435456 (256 MiB)");
+		}
+	}
+	if (context.TryGetCurrentSetting("duckice_cache_dir", v) && !v.IsNull()) {
+		cache_dir = StringValue::Get(v.DefaultCastAs(LogicalType::VARCHAR));
+	}
+	if (context.TryGetCurrentSetting("duckice_cache_max_bytes", v) && !v.IsNull()) {
+		cache_max_bytes = UBigIntValue::Get(v.DefaultCastAs(LogicalType::UBIGINT));
+	}
+}
+
+void ApplyLiveCacheOptions(ClientContext &context, DuckIceRequest &req, std::string &cache_dir_storage) {
+	uint64_t meta_bytes = 0;
+	uint64_t max_bytes = 0;
+	ReadLiveCacheOptions(context, meta_bytes, cache_dir_storage, max_bytes);
+	req.meta_cache_bytes = meta_bytes;
+	req.cache_dir.ptr =
+	    cache_dir_storage.empty() ? nullptr : reinterpret_cast<const uint8_t *>(cache_dir_storage.data());
+	req.cache_dir.len = cache_dir_storage.size();
+	req.cache_max_bytes = max_bytes;
+}
+
+CacheStatsPair RuntimeHandle::GetCacheStats(const std::string &cache_dir, uint64_t cache_max_bytes,
+                                            uint64_t meta_cache_bytes) {
+	CacheStatsPair out;
+	DuckIceBytes dir_bytes{cache_dir.empty() ? nullptr : reinterpret_cast<const uint8_t *>(cache_dir.data()),
+	                       cache_dir.size()};
+	DuckIceError *error = nullptr;
+	uint32_t status = duckice_cache_stats(runtime, dir_bytes, cache_max_bytes, meta_cache_bytes, &out.meta,
+	                                      &out.tiles, &error);
+	if (status != DUCKICE_STATUS_OK) {
+		string message = ErrorText(error);
+		uint32_t code = error ? error->code : DUCKICE_ERROR_INTERNAL;
+		if (error) {
+			AbiFreeError(error);
+		}
+		throw ErrorToException(code, message);
+	}
+	return out;
+}
+
+void RuntimeHandle::ClearCache(const std::string &cache_dir) {
+	DuckIceBytes dir_bytes{cache_dir.empty() ? nullptr : reinterpret_cast<const uint8_t *>(cache_dir.data()),
+	                       cache_dir.size()};
+	DuckIceError *error = nullptr;
+	uint32_t status = duckice_cache_clear(runtime, dir_bytes, &error);
+	if (status != DUCKICE_STATUS_OK) {
+		string message = ErrorText(error);
+		uint32_t code = error ? error->code : DUCKICE_ERROR_INTERNAL;
+		if (error) {
+			AbiFreeError(error);
+		}
+		throw ErrorToException(code, message);
+	}
+}
+
 void RuntimeHandle::Shutdown() {
 	if (runtime) {
 		duckice_runtime_destroy(runtime);

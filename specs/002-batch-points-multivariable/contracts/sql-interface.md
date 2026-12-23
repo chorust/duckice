@@ -43,6 +43,21 @@ read_icechunk_points(source VARCHAR, points_table TABLE, <共享参数>, match :
 - 站点预算与验证与 `points` 参数完全一致（`1..=4096` 行、非 NULL、非空白、区分大小写唯一、单 ID `<= 1024 B`、总 ID `<= 4 MiB`、有限 `latitude in [-90, 90]`、有限 `longitude in [-180, 180)`）；绑定期、初始化与执行启动均执行外部访问权限检查，支持 `conn.interrupt()` 取消。
 - `read_icechunk_points` 固定 `projection_pushdown = false`。
 
+### 缓存配置与管理（L7）
+
+注册 3 个 `GLOBAL` DuckDB 扩展选项（每次执行在 `init_global` / `PointsTableFinalize` 实时读取，不冻结在绑定数据中）：
+
+| 选项 | 类型 | 默认值 | 约束与语义 |
+|---|---|---|---|
+| `duckice_meta_cache_bytes` | `UBIGINT` | `33554432`（32 MiB） | 每数据库实例不可变内存元数据缓存上限（`0..=268435456`）；`0` 完全关闭内存缓存（供冷字节计量回归测试使用）。两级结构：Tier 1（约 3/8）存压缩坐标与 `(repo, snapshot, variable, init, stat)` 层引用表；Tier 2（约 5/8）存 `snapshots/*`、`manifests/*` 及显式快照专属 `repo@snap:<id>`。绝不缓存 `Version::Main` 的 `/repo` 或变量数据块 |
+| `duckice_cache_dir` | `VARCHAR` | `''`（关闭） | 可选本地 `.ditl` v1 空间瓦片 LRU 缓存目录。空字符串保证零磁盘 I/O；已存在但非目录路径报错。`.ditl` v1 采用 `128×128` `shuf_zstd1`（`codec_id = 2`）、`aws-lc-rs` SHA-256 键、硬件 CRC32C 与 `pread` 无 `mmap` 读取；损坏自动删除并回退远端抓取 |
+| `duckice_cache_max_bytes` | `UBIGINT` | `2147483648`（2 GiB） | `duckice_cache_dir` 磁盘上限（`0` 关闭读写）。跨进程 `flock` LRU 淘汰，超限回落至 90%；仅回收 `mtime >= 60s` 的过期 `.tmp` |
+
+本地诊断与清理（不联网）：
+- `duckice_cache_stats()` → `TABLE(scope VARCHAR, entries BIGINT, bytes BIGINT, max_bytes BIGINT, hits BIGINT, misses BIGINT, evictions BIGINT)`，返回 `'meta_memory'` 与 `'local_tiles'` 两行。
+- `PRAGMA duckice_clear_cache`：清空内存元数据缓存，并删除 `duckice_cache_dir` 下所有 `.ditl` 与过期（`>= 60s`）`.tmp` 文件。
+- `enable_external_access = false` 始终在任何内存或本地瓦片缓存查询之前拒绝。
+
 ### 执行超时
 
 `read_icechunk`、`read_icechunk_regions` 和 `read_icechunk_points` 均接受可选的 `BIGINT` 命名参数 `execution_timeout_sec`，取值范围为 `1..=86400` 秒。省略时使用 300 秒。显式 `NULL` 和越界值在绑定时拒绝。超时覆盖本次读取执行，单次 HTTP 请求仍受独立的请求超时约束。执行超时按 `resource`（9）报告。

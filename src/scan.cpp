@@ -85,6 +85,12 @@ ScanGlobalState::ScanGlobalState(ClientContext &context, const ScanBindData &bin
 	RequireExternalAccess(context);
 
 	DuckIceRequest req = bind.request->Abi();
+	std::string cache_dir_storage;
+	const bool is_read_op = req.op == DUCKICE_OP_POINT || req.op == DUCKICE_OP_BBOX ||
+	                        req.op == DUCKICE_OP_REGIONS || req.op == DUCKICE_OP_POINTS;
+	if (is_read_op) {
+		ApplyLiveCacheOptions(context, req, cache_dir_storage);
+	}
 	if (bind.projection_pushdown && !column_ids.empty()) {
 		uint64_t mask = 0;
 		for (auto col_id : column_ids) {

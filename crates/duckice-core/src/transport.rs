@@ -203,6 +203,7 @@ impl TransportRuntime {
             deadline,
             dispatch: Mutex::new(DispatchState::default()),
             last_sequence: AtomicU64::new(0),
+            object_cache: Mutex::new(None),
         });
         let mut registry = registry_lock();
         registry.executions.insert(id, Arc::downgrade(&inner));
@@ -244,6 +245,14 @@ impl ExecutionContext {
 
     pub fn t1(&self) -> Option<Instant> {
         lock(&self.inner.dispatch).t1
+    }
+
+    pub fn set_object_cache(&self, policy: crate::cache::ObjectCachePolicy) {
+        *lock(&self.inner.object_cache) = Some(policy);
+    }
+
+    pub fn clear_object_cache(&self) {
+        *lock(&self.inner.object_cache) = None;
     }
 }
 
@@ -882,6 +891,7 @@ struct ExecutionState {
     deadline: Instant,
     dispatch: Mutex<DispatchState>,
     last_sequence: AtomicU64,
+    object_cache: Mutex<Option<crate::cache::ObjectCachePolicy>>,
 }
 
 #[derive(Debug, Default)]
@@ -1054,6 +1064,37 @@ impl HttpService for InstrumentedService {
         check_execution(&self.execution, deadline)?;
         validate_request_uri(&request)?;
 
+        let cache_policy = lock(&self.execution.object_cache).clone();
+        let cache_key = if request.method() == http::Method::GET {
+            cache_policy.as_ref().and_then(|policy| {
+                tier2_cache_key(policy, &request)
+            })
+        } else {
+            None
+        };
+        if let (Some(policy), Some(key)) = (&cache_policy, &cache_key) {
+            if let Some(hit) = policy.cache.get_object(policy.max_bytes, key) {
+                let mut builder = http::Response::builder().status(hit.status);
+                builder = builder.header(http::header::CONTENT_LENGTH, hit.body.len());
+                if let Some(v) = &hit.content_range {
+                    builder = builder.header(http::header::CONTENT_RANGE, v);
+                }
+                if let Some(v) = &hit.content_type {
+                    builder = builder.header(http::header::CONTENT_TYPE, v);
+                }
+                if let Some(v) = &hit.etag {
+                    builder = builder.header(http::header::ETAG, v);
+                }
+                if let Some(v) = &hit.last_modified {
+                    builder = builder.header(http::header::LAST_MODIFIED, v);
+                }
+                let body = http_body_util::Full::new(hit.body).map_err(|never| match never {});
+                return builder
+                    .body(HttpResponseBody::new(body))
+                    .map_err(|_| service_error(HttpErrorKind::Unknown, "cached response build failed"));
+            }
+        }
+
         // Waiting for a permit must not consume the request's own timeout
         // budget: the deadline is re-armed after admission so a queued request
         // still receives its full 30 s (bounded by the execution deadline).
@@ -1086,13 +1127,148 @@ impl HttpService for InstrumentedService {
         };
 
         let (parts, body) = response.into_parts();
-        let body = HttpResponseBody::new(TimedResponseBody::new(
+        let timed = TimedResponseBody::new(
             body,
             permit,
             self.execution.cancellation.clone(),
             deadline,
-        ));
-        Ok(HttpResponse::from_parts(parts, body))
+        );
+        if let (Some(policy), Some(key)) = (cache_policy, cache_key) {
+            let status = parts.status.as_u16();
+            if (status == 200 || status == 206) && policy.max_bytes > 0 {
+                let tier2_cap = policy
+                    .max_bytes
+                    .min(crate::cache::MAX_META_CACHE_BYTES)
+                    .saturating_sub(
+                        policy
+                            .max_bytes
+                            .min(crate::cache::MAX_META_CACHE_BYTES)
+                            .saturating_mul(3)
+                            / 8,
+                    );
+                let header_str = |name: http::header::HeaderName| {
+                    parts
+                        .headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                };
+                let template = crate::cache::CachedHttpObject {
+                    status,
+                    content_range: header_str(http::header::CONTENT_RANGE),
+                    content_type: header_str(http::header::CONTENT_TYPE),
+                    etag: header_str(http::header::ETAG),
+                    last_modified: header_str(http::header::LAST_MODIFIED),
+                    body: Bytes::new(),
+                };
+                let caching = CachingResponseBody {
+                    inner: timed,
+                    policy,
+                    key,
+                    template,
+                    acc: Vec::new(),
+                    max_entry_bytes: tier2_cap.min(16 * 1024 * 1024) as usize,
+                    aborted: false,
+                };
+                return Ok(HttpResponse::from_parts(parts, HttpResponseBody::new(caching)));
+            }
+        }
+        Ok(HttpResponse::from_parts(parts, HttpResponseBody::new(timed)))
+    }
+}
+
+fn tier2_cache_key(
+    policy: &crate::cache::ObjectCachePolicy,
+    request: &HttpRequest,
+) -> Option<crate::cache::Tier2Key> {
+    if policy.max_bytes == 0 {
+        return None;
+    }
+    let path = request.uri().path();
+    let object_key = if let Some(idx) = path.find("/snapshots/") {
+        path[idx + 1..].to_owned()
+    } else if let Some(idx) = path.find("/manifests/") {
+        path[idx + 1..].to_owned()
+    } else if path.ends_with("/repo") {
+        let snap = policy.explicit_snapshot.as_ref()?;
+        format!("repo@snap:{snap}")
+    } else {
+        return None;
+    };
+    let range_header = request
+        .headers()
+        .get(http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(Arc::<str>::from);
+    Some(crate::cache::Tier2Key {
+        repo_uri: Arc::clone(&policy.repo_uri),
+        object_key: Arc::from(object_key),
+        range_header,
+    })
+}
+
+struct CachingResponseBody<B> {
+    inner: B,
+    policy: crate::cache::ObjectCachePolicy,
+    key: crate::cache::Tier2Key,
+    template: crate::cache::CachedHttpObject,
+    acc: Vec<u8>,
+    max_entry_bytes: usize,
+    aborted: bool,
+}
+
+impl<B> Body for CachingResponseBody<B>
+where
+    B: Body<Data = Bytes, Error = HttpError> + Send + Sync + Unpin + 'static,
+{
+    type Data = Bytes;
+    type Error = HttpError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if !this.aborted {
+                    if let Some(data) = frame.data_ref() {
+                        if this.acc.len().saturating_add(data.len()) <= this.max_entry_bytes {
+                            this.acc.extend_from_slice(data);
+                        } else {
+                            this.aborted = true;
+                            this.acc.clear();
+                            this.acc.shrink_to_fit();
+                        }
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.aborted = true;
+                this.acc.clear();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                if !this.aborted {
+                    let mut obj = this.template.clone();
+                    obj.body = Bytes::from(std::mem::take(&mut this.acc));
+                    this.policy
+                        .cache
+                        .insert_object(this.policy.max_bytes, this.key.clone(), obj);
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 

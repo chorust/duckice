@@ -191,10 +191,74 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         let pool = Arc::clone(decoder_pool);
         let session = self.session.clone();
         let transport_exec = self.transport_execution.clone();
+        let tile_cache = self.tile_cache.clone();
+        let repo_uri = self.repo_uri.clone();
+        let snapshot_id = self.snapshot_id.clone();
+        let init_index = self.init_index;
+        let stat_index = self.statistic_indices.get(stat_pos).copied().unwrap_or(0);
+        let lead_index = self.leads[lead_pos].index as u64;
         #[cfg(test)]
         let data = Arc::clone(&var.data);
 
         tasks.spawn(async move {
+            let tile_key = tile_cache.as_ref().and_then(|_| match &source {
+                LayerSource::Virtual {
+                    url,
+                    range,
+                    checksum,
+                } => Some(crate::tile_cache::TileCache::key_for_virtual(
+                    url,
+                    range,
+                    checksum.as_ref(),
+                )),
+                LayerSource::NativeRef { length, .. } => Some(
+                    crate::tile_cache::TileCache::key_for_native(
+                        &repo_uri,
+                        &snapshot_id,
+                        &name,
+                        init_index,
+                        stat_index,
+                        lead_index,
+                        *length,
+                    ),
+                ),
+                _ => None,
+            });
+
+            if let (Some(tc), Some(key)) = (tile_cache.clone(), tile_key) {
+                let points_hit = Arc::clone(&points);
+                let exec_hit = exec.clone();
+                let cancel_hit = cancel.clone();
+                let hit = tokio::task::spawn_blocking(move || {
+                    exec_hit.check_active()?;
+                    if cancel_hit.is_cancelled() {
+                        return Err(ReaderError::Session(SessionError::Transport(
+                            "HTTPS request cancelled".into(),
+                        )));
+                    }
+                    let started = Instant::now();
+                    let samples = tc.read_layer(&key, shape, layer, &points_hit);
+                    Ok::<_, ReaderError>((samples, started.elapsed().as_micros() as u64))
+                })
+                .await
+                .map_err(|e| {
+                    ReaderError::Session(SessionError::Transport(redact(&format!(
+                        "tile cache read task failed: {e}"
+                    ))))
+                })??;
+                if let (Some(samples), decode_us) = hit {
+                    return Ok(DecodedLayer {
+                        stat_pos,
+                        var_idx,
+                        lead_pos,
+                        fetched_bytes: 0,
+                        fetch_us: 0,
+                        decode_us,
+                        samples,
+                    });
+                }
+            }
+
             let decode_whole = |encoded: bytes::Bytes,
                                 fetch_us: u64,
                                 exec: Execution,
@@ -202,7 +266,9 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                 reservation: BudgetLease,
                                 pool: Arc<Mutex<Vec<ReusableZstdDecoder>>>,
                                 name: String,
-                                points: Arc<[StatisticalPoint]>| async move {
+                                points: Arc<[StatisticalPoint]>,
+                                tile_cache_w: Option<crate::tile_cache::TileCache>,
+                                tile_key_w: Option<[u8; 32]>| async move {
                 let fetched_bytes = encoded.len() as u64;
                 let permit = exec.acquire_streaming_decode_permit().await?;
                 let exec_blocking = exec.clone();
@@ -216,18 +282,39 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         )
                         .into());
                     }
+                    let mut band_writer = match (tile_cache_w, tile_key_w) {
+                        (Some(tc), Some(key)) => {
+                            let band_bytes = crate::tile_cache::TileCache::band_buffer_bytes(shape);
+                            if _reservation.try_add(band_bytes).is_ok() {
+                                tc.begin_write(&key, shape).ok().flatten()
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
                     let mut decoder = DecoderGuard::acquire(pool)?;
                     let started = Instant::now();
-                    let samples = decoder.as_mut().decode_slice(
+                    let mut state = decoder.as_mut().begin_layer(
                         layer,
                         &name,
-                        &encoded,
                         shape,
+                        Some(encoded.len() as u64),
+                    )?;
+                    decoder.as_mut().feed(
+                        &mut state,
+                        &name,
+                        &encoded,
                         &points,
                         &exec_blocking,
                         &|| cancel.is_cancelled(),
                         &mut || _reservation.try_add(LARGE_WINDOW_EXTRA_BYTES),
+                        band_writer.as_mut(),
                     )?;
+                    let samples = decoder.as_mut().finish(state, &name)?;
+                    if let Some(writer) = band_writer {
+                        let _ = writer.commit();
+                    }
                     Ok::<_, ReaderError>((samples, started.elapsed().as_micros() as u64))
                 })
                 .await
@@ -270,8 +357,19 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         .await
                         .map_err(SessionError::from)?;
                         let fetch_us = fetch_started.elapsed().as_micros() as u64;
-                        decode_whole(encoded, fetch_us, exec, cancel, reservation, pool, name, points)
-                            .await
+                        decode_whole(
+                            encoded,
+                            fetch_us,
+                            exec,
+                            cancel,
+                            reservation,
+                            pool,
+                            name,
+                            points,
+                            tile_cache,
+                            tile_key,
+                        )
+                        .await
                     } else {
                         let mut fetch_us = 0u64;
                         let mut decode_us = 0u64;
@@ -288,6 +386,18 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         fetch_us =
                             fetch_us.saturating_add(open_started.elapsed().as_micros() as u64);
                         let expected_len = stream.expected_len();
+                        let mut band_writer = match (tile_cache, tile_key) {
+                            (Some(tc), Some(key)) => {
+                                let band_bytes =
+                                    crate::tile_cache::TileCache::band_buffer_bytes(shape);
+                                if reservation.try_add(band_bytes).is_ok() {
+                                    tc.begin_write(&key, shape).ok().flatten()
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
                         let mut decoder = DecoderGuard::acquire(pool)?;
                         let mut state = decoder.as_mut().begin_layer(
                             layer,
@@ -299,6 +409,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         let flush = |decoder: DecoderGuard,
                                      mut state: crate::statistic::LayerStreamState,
                                      mut buf: Vec<u8>,
+                                     mut writer: Option<crate::tile_cache::TileBandWriter>,
                                      exec: Execution,
                                      cancel: CancellationToken,
                                      reservation: BudgetLease,
@@ -325,10 +436,11 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                     &exec_blocking,
                                     &|| cancel.is_cancelled(),
                                     &mut || reservation.try_add(LARGE_WINDOW_EXTRA_BYTES),
+                                    writer.as_mut(),
                                 )?;
                                 let elapsed = started.elapsed().as_micros() as u64;
                                 buf.clear();
-                                Ok::<_, ReaderError>((decoder, state, buf, elapsed))
+                                Ok::<_, ReaderError>((decoder, state, buf, writer, elapsed))
                             })
                             .await
                             .map_err(|e| {
@@ -358,10 +470,11 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             fetched_bytes = fetched_bytes.saturating_add(chunk.len() as u64);
                             pending_in.extend_from_slice(&chunk);
                             if pending_in.len() >= FEED_COALESCE_BYTES {
-                                let (d, s, b, elapsed) = flush(
+                                let (d, s, b, w, elapsed) = flush(
                                     decoder,
                                     state,
                                     pending_in,
+                                    band_writer,
                                     exec.clone(),
                                     cancel.clone(),
                                     reservation.clone(),
@@ -372,14 +485,16 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                                 decoder = d;
                                 state = s;
                                 pending_in = b;
+                                band_writer = w;
                                 decode_us = decode_us.saturating_add(elapsed);
                             }
                         }
                         if !pending_in.is_empty() {
-                            let (d, s, _b, elapsed) = flush(
+                            let (d, s, _b, w, elapsed) = flush(
                                 decoder,
                                 state,
                                 pending_in,
+                                band_writer,
                                 exec.clone(),
                                 cancel.clone(),
                                 reservation.clone(),
@@ -389,10 +504,14 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                             .await?;
                             decoder = d;
                             state = s;
+                            band_writer = w;
                             decode_us = decode_us.saturating_add(elapsed);
                         }
                         let fin_started = Instant::now();
                         let samples = decoder.as_mut().finish(state, &name)?;
+                        if let Some(writer) = band_writer {
+                            let _ = tokio::task::spawn_blocking(move || writer.commit()).await;
+                        }
                         decode_us =
                             decode_us.saturating_add(fin_started.elapsed().as_micros() as u64);
                         Ok(DecodedLayer {
@@ -407,7 +526,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                     }
                 }
                 LayerSource::Inline(encoded) => {
-                    decode_whole(encoded, 0, exec, cancel, reservation, pool, name, points).await
+                    decode_whole(encoded, 0, exec, cancel, reservation, pool, name, points, None, None).await
                 }
                 LayerSource::NativeRef {
                     path,
@@ -445,8 +564,19 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         )
                         .into());
                     }
-                    decode_whole(encoded, fetch_us, exec, cancel, reservation, pool, name, points)
-                        .await
+                    decode_whole(
+                        encoded,
+                        fetch_us,
+                        exec,
+                        cancel,
+                        reservation,
+                        pool,
+                        name,
+                        points,
+                        tile_cache,
+                        tile_key,
+                    )
+                    .await
                 }
                 #[cfg(test)]
                 LayerSource::StoreFallback { key, length } => {
@@ -476,8 +606,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         )
                         .into());
                     }
-                    decode_whole(encoded, fetch_us, exec, cancel, reservation, pool, name, points)
-                        .await
+                    decode_whole(encoded, fetch_us, exec, cancel, reservation, pool, name, points, None, None).await
                 }
                 LayerSource::Missing => unreachable!(),
             }
@@ -1220,12 +1349,14 @@ mod tests {
             region_ids: Vec::new(),
             points: Vec::new(),
             statistic_labels: vec!["mean".into()],
+            statistic_indices: vec![0],
             emit_statistic_in_batch: false,
             projected_var_count: 1,
             max_decode_work_bytes: scratch,
             projected_buffer_bytes: scratch,
             session: None,
             transport_execution: None,
+            tile_cache: None,
         }
     }
 

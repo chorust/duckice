@@ -369,6 +369,9 @@ impl ReadRequestSpec {
         statistic: Option<&'a str>,
         statistics: &'a [String],
         projected_var_mask: Option<u64>,
+        meta_cache: Option<Arc<duckice_core::cache::MetaCache>>,
+        meta_cache_bytes: u64,
+        tile_cache: Option<duckice_core::tile_cache::TileCache>,
     ) -> MultiReadQuery<'a> {
         MultiReadQuery {
             variables: &self.variables,
@@ -379,6 +382,9 @@ impl ReadRequestSpec {
             min_lead_sec: self.min_sec,
             max_lead_sec: self.max_sec,
             selection,
+            meta_cache,
+            meta_cache_bytes,
+            tile_cache,
         }
     }
 }
@@ -695,14 +701,38 @@ pub(crate) fn start_read(
         let statistic = producer.request().statistic.as_deref();
         let statistics = &producer.request().statistics;
         let projected_var_mask = producer.request().projected_var_mask;
+        let meta_cache = Arc::clone(&producer.inner.meta_cache);
+        let meta_cache_bytes = producer.request().meta_cache_bytes;
+        let cache_dir_str = std::str::from_utf8(&producer.request().cache_dir)
+            .map_err(|_| ScanError::new(ERROR_RESOURCE, "duckice_cache_dir must be valid UTF-8"))?;
+        let tile_cache = duckice_core::tile_cache::TileCache::new(
+            std::path::PathBuf::from(cache_dir_str),
+            producer.request().cache_max_bytes,
+            Arc::clone(&meta_cache.tile_counters),
+        )
+        .map_err(|msg| ScanError::new(ERROR_RESOURCE, msg))?;
         let stat_axis_hint = statistic.or_else(|| statistics.first().map(String::as_str));
-        let repo = duckice_core::session::OpenRepository::open(&source, &spec.version, &execution)
-            .await
-            .map_err(|error| ScanError::new(error.code(), error.to_string()))?;
+        let repo = duckice_core::session::OpenRepository::open_with_cache(
+            &source,
+            &spec.version,
+            &execution,
+            Some(&meta_cache),
+            meta_cache_bytes,
+        )
+        .await
+        .map_err(|error| ScanError::new(error.code(), error.to_string()))?;
         let store = repo.store();
         let (selection, axes) = match selection {
             DecodedSelection::Regions(region) => {
-                let axes = MultiReader::read_axes(&store, stat_axis_hint).await?;
+                let axes = MultiReader::read_axes_cached(
+                    repo.repo_uri(),
+                    &repo.snapshot_id().to_string(),
+                    &store,
+                    stat_axis_hint,
+                    Some(&meta_cache),
+                    meta_cache_bytes,
+                )
+                .await?;
                 let selection = select_regions(
                     &axes,
                     region,
@@ -718,7 +748,15 @@ pub(crate) fn start_read(
             DecodedSelection::Points { points, mode } => (MultiSelection::Points { points, mode }, None),
         };
         let reader = {
-            let query = spec.query(&selection, statistic, statistics, projected_var_mask);
+            let query = spec.query(
+                &selection,
+                statistic,
+                statistics,
+                projected_var_mask,
+                Some(meta_cache),
+                meta_cache_bytes,
+                tile_cache,
+            );
             match &axes {
                 Some(axes) => MultiReader::plan_with_axes_streaming(&repo, store, &query, axes).await?,
                 None => MultiReader::plan_streaming(&repo, store, &query).await?,

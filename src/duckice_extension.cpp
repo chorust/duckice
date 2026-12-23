@@ -12,6 +12,8 @@
 #include "duckice_scan.hpp"
 
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/function/pragma_function.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/value.hpp"
 
@@ -1054,8 +1056,11 @@ static duckdb::OperatorFinalizeResultType PointsTableFinalize(duckdb::ExecutionC
 		auto req_copy = bind.request->Copy();
 		req_copy->points = std::move(state.collected_points);
 		req_copy->RebindPointers();
+		DuckIceRequest req = req_copy->Abi();
+		std::string cache_dir_storage;
+		ApplyLiveCacheOptions(exec_ctx.client, req, cache_dir_storage);
 		auto &runtime = RuntimeHandle::Get(exec_ctx.client);
-		state.scan = runtime.Start(req_copy->Abi());
+		state.scan = runtime.Start(req);
 		state.started = true;
 	}
 	for (;;) {
@@ -1416,8 +1421,88 @@ static void RegisterProbeFunctions(duckdb::ExtensionLoader &loader) {
 }
 #endif
 
+struct CacheStatsGlobalState : public duckdb::GlobalTableFunctionState {
+	CacheStatsPair stats;
+	bool emitted = false;
+	idx_t MaxThreads() const override {
+		return 1;
+	}
+};
+
+static duckdb::unique_ptr<duckdb::FunctionData> CacheStatsBind(duckdb::ClientContext &,
+                                                               duckdb::TableFunctionBindInput &,
+                                                               duckdb::vector<duckdb::LogicalType> &return_types,
+                                                               ColumnNames &names) {
+	return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT,
+	                duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT,
+	                duckdb::LogicalType::BIGINT};
+	names = {"scope", "entries", "bytes", "max_bytes", "hits", "misses", "evictions"};
+	return duckdb::make_uniq<duckdb::TableFunctionData>();
+}
+
+static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> CacheStatsInit(duckdb::ClientContext &context,
+                                                                           duckdb::TableFunctionInitInput &) {
+	auto state = duckdb::make_uniq<CacheStatsGlobalState>();
+	uint64_t meta_bytes = 0;
+	uint64_t max_bytes = 0;
+	std::string cache_dir;
+	ReadLiveCacheOptions(context, meta_bytes, cache_dir, max_bytes);
+	state->stats = RuntimeHandle::Get(context).GetCacheStats(cache_dir, max_bytes, meta_bytes);
+	return std::move(state);
+}
+
+static void CacheStatsFunction(duckdb::ClientContext &, duckdb::TableFunctionInput &input, duckdb::DataChunk &output) {
+	auto &state = input.global_state->Cast<CacheStatsGlobalState>();
+	if (state.emitted) {
+		SetOutputCardinality(output, 0);
+		return;
+	}
+	state.emitted = true;
+	const char *scopes[2] = {"meta_memory", "local_tiles"};
+	const DuckIceCacheStats *rows[2] = {&state.stats.meta, &state.stats.tiles};
+	SetOutputCardinality(output, 2);
+	for (idx_t r = 0; r < 2; r++) {
+		output.data[0].SetValue(r, duckdb::Value(scopes[r]));
+		output.data[1].SetValue(r, duckdb::Value::BIGINT(static_cast<int64_t>(rows[r]->entries)));
+		output.data[2].SetValue(r, duckdb::Value::BIGINT(static_cast<int64_t>(rows[r]->bytes)));
+		output.data[3].SetValue(r, duckdb::Value::BIGINT(static_cast<int64_t>(rows[r]->max_bytes)));
+		output.data[4].SetValue(r, duckdb::Value::BIGINT(static_cast<int64_t>(rows[r]->hits)));
+		output.data[5].SetValue(r, duckdb::Value::BIGINT(static_cast<int64_t>(rows[r]->misses)));
+		output.data[6].SetValue(r, duckdb::Value::BIGINT(static_cast<int64_t>(rows[r]->evictions)));
+	}
+}
+
+static void ClearCachePragma(duckdb::ClientContext &context, const duckdb::FunctionParameters &) {
+	uint64_t meta_bytes = 0;
+	uint64_t max_bytes = 0;
+	std::string cache_dir;
+	ReadLiveCacheOptions(context, meta_bytes, cache_dir, max_bytes);
+	RuntimeHandle::Get(context).ClearCache(cache_dir);
+}
+
+static void RegisterCacheOptionsAndFunctions(duckdb::ExtensionLoader &loader) {
+	auto &config = duckdb::DBConfig::GetConfig(loader.GetDatabaseInstance());
+	config.AddExtensionOption(
+	    "duckice_meta_cache_bytes",
+	    "Maximum in-memory immutable metadata cache budget in bytes (0 disables caching; max 268435456).",
+	    duckdb::LogicalType::UBIGINT, duckdb::Value::UBIGINT(33554432ULL), nullptr, duckdb::SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "duckice_cache_dir",
+	    "Optional local filesystem directory for bounded .ditl spatial-tile LRU cache (empty disables disk I/O).",
+	    duckdb::LogicalType::VARCHAR, duckdb::Value(""), nullptr, duckdb::SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "duckice_cache_max_bytes",
+	    "Maximum disk budget in bytes for duckice_cache_dir (0 disables tile cache reads/writes).",
+	    duckdb::LogicalType::UBIGINT, duckdb::Value::UBIGINT(2147483648ULL), nullptr, duckdb::SetScope::GLOBAL);
+
+	duckdb::TableFunction stats_fn("duckice_cache_stats", {}, CacheStatsFunction, CacheStatsBind, CacheStatsInit);
+	loader.RegisterFunction(stats_fn);
+	loader.RegisterFunction(duckdb::PragmaFunction::PragmaStatement("duckice_clear_cache", ClearCachePragma));
+}
+
 static void LoadInternal(duckdb::ExtensionLoader &loader) {
 	loader.SetDescription("Read-only Icechunk data access for DuckDB.");
+	RegisterCacheOptionsAndFunctions(loader);
 	RegisterReadFunctions(loader);
 #ifdef DUCKICE_TESTING
 	RegisterProbeFunctions(loader);

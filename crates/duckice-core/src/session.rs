@@ -214,6 +214,32 @@ impl OpenRepository {
         version: &Version,
         execution: &ExecutionContext,
     ) -> Result<Self, SessionError> {
+        Self::open_with_cache(repo_uri, version, execution, None, 0).await
+    }
+
+    pub async fn open_with_cache(
+        repo_uri: &str,
+        version: &Version,
+        execution: &ExecutionContext,
+        meta_cache: Option<&Arc<crate::cache::MetaCache>>,
+        meta_cache_bytes: u64,
+    ) -> Result<Self, SessionError> {
+        let base = repo_uri.strip_suffix('/').unwrap_or(repo_uri);
+        if let (Some(cache), true) = (meta_cache, meta_cache_bytes > 0) {
+            let explicit_snapshot = match version {
+                Version::Snapshot(id) => Some(Arc::<str>::from(id.as_str())),
+                // Version::Main MUST always resolve live tip from remote `/repo`.
+                Version::Main => None,
+            };
+            execution.set_object_cache(crate::cache::ObjectCachePolicy {
+                cache: Arc::clone(cache),
+                repo_uri: Arc::from(base),
+                max_bytes: meta_cache_bytes,
+                explicit_snapshot,
+            });
+        } else {
+            execution.clear_object_cache();
+        }
         let version_info = match version {
             Version::Main => VersionInfo::BranchTipRef("main".to_string()),
             Version::Snapshot(id) => VersionInfo::SnapshotId(
@@ -221,7 +247,6 @@ impl OpenRepository {
                     .map_err(|_| SessionError::Snapshot("invalid snapshot id".to_owned()))?,
             ),
         };
-        let base = repo_uri.strip_suffix('/').unwrap_or(repo_uri);
         let wn3 = is_wn3_repository(base);
         let storage = new_https_storage(if wn3 { base } else { repo_uri }, execution)?;
         let storage: Arc<dyn Storage + Send + Sync> = Arc::new(storage);

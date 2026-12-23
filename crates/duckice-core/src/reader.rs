@@ -140,7 +140,7 @@ pub enum MultiSelection {
 }
 
 /// Query parameters for multi-variable and/or batch-point columnar reads.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MultiReadQuery<'a> {
     pub variables: &'a [String],
     pub statistic: Option<&'a str>,
@@ -150,6 +150,9 @@ pub struct MultiReadQuery<'a> {
     pub min_lead_sec: i64,
     pub max_lead_sec: i64,
     pub selection: &'a MultiSelection,
+    pub meta_cache: Option<Arc<crate::cache::MetaCache>>,
+    pub meta_cache_bytes: u64,
+    pub tile_cache: Option<crate::tile_cache::TileCache>,
 }
 
 /// Dense columnar result buffer produced by [`MultiReader::read_all`].
@@ -519,12 +522,14 @@ where
     region_ids: Vec<String>,
     points: Vec<PointMeta>,
     statistic_labels: Vec<String>,
+    statistic_indices: Vec<u64>,
     emit_statistic_in_batch: bool,
     projected_var_count: usize,
     max_decode_work_bytes: u64,
     projected_buffer_bytes: u64,
     session: Option<Arc<icechunk::session::Session>>,
     transport_execution: Option<crate::transport::ExecutionContext>,
+    tile_cache: Option<crate::tile_cache::TileCache>,
 }
 
 impl<S> MultiReader<S>
@@ -589,50 +594,163 @@ where
         let emit_statistic_in_batch = !query.statistics.is_empty();
         let stat_selector = has_statistic.then_some("statistic");
         let (lat_name, lon_name) = spatial_names(stat_selector);
-        let init_fut = async {
-            crate::array::open_coordinate(Arc::clone(&store), "init_time")
-                .await
-                .map_err(ReaderError::from)
+        let repo_uri_base = repo.repo_uri().strip_suffix('/').unwrap_or(repo.repo_uri());
+        let snapshot_id_str = repo.snapshot_id().to_string();
+        let axes_cache_key = crate::cache::Tier1Key::Axes {
+            repo_uri: Arc::from(repo_uri_base),
+            snapshot_id: Arc::from(snapshot_id_str.as_str()),
+            statistical: has_statistic,
         };
-        let lead_fut = async {
-            crate::array::open_coordinate(Arc::clone(&store), "lead_time")
-                .await
-                .map_err(ReaderError::from)
-        };
-        let stat_fut = async {
-            if has_statistic {
-                crate::statistic::select_many(Arc::clone(&store), &requested_stats)
+        let cached_axes = query
+            .meta_cache
+            .as_ref()
+            .filter(|_| query.meta_cache_bytes > 0)
+            .and_then(|c| c.get_axes(query.meta_cache_bytes, &axes_cache_key));
+
+        let (
+            init_shape,
+            lead_shape,
+            lat_shape,
+            lon_shape,
+            stat_shape_opt,
+            stat_labels_opt,
+            lat_values,
+            lon_values,
+            init_values_cached,
+            lead_values_cached,
+            init_arr_opt,
+            lead_arr_opt,
+        ) = if let Some(cached) = cached_axes {
+            (
+                cached.init_shape.clone(),
+                cached.lead_shape.clone(),
+                cached.lat_shape.clone(),
+                cached.lon_shape.clone(),
+                cached.stat_shape.clone(),
+                cached.stat_labels.clone(),
+                cached.lat_values.to_vec(),
+                cached.lon_values.to_vec(),
+                Some(cached.init_values.to_vec()),
+                Some(cached.lead_values.to_vec()),
+                None,
+                None,
+            )
+        } else {
+            let init_fut = async {
+                crate::array::open_coordinate(Arc::clone(&store), "init_time")
                     .await
-                    .map(Some)
-            } else {
-                Ok(None)
-            }
-        };
-        let spatial_fut = async {
-            match predecoded_axes {
-                Some(axes) => Ok((
-                    crate::array::ArrayShape {
-                        shape: vec![axes.latitude.len() as u64],
-                        dimension_names: vec![lat_name.to_owned()],
-                    },
-                    crate::array::ArrayShape {
-                        shape: vec![axes.longitude.len() as u64],
-                        dimension_names: vec![lon_name.to_owned()],
-                    },
-                    axes.latitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
-                    axes.longitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
-                )),
-                None => {
-                    let [(lat_shape, lat_values), (lon_shape, lon_values)] =
-                        read_spatial_axes(&store, stat_selector).await?;
-                    Ok((lat_shape, lon_shape, lat_values, lon_values))
+                    .map_err(ReaderError::from)
+            };
+            let lead_fut = async {
+                crate::array::open_coordinate(Arc::clone(&store), "lead_time")
+                    .await
+                    .map_err(ReaderError::from)
+            };
+            let stat_fut = async {
+                if has_statistic {
+                    let axis = crate::array::open_coordinate(Arc::clone(&store), "statistic").await?;
+                    let mut labels = Vec::with_capacity(axis.shape.shape[0] as usize);
+                    let mut seen = std::collections::HashSet::new();
+                    let mut index = 0u64;
+                    for chunk in 0..axis.array.chunk_grid_shape()[0] {
+                        let chunk_labels: Vec<String> = axis
+                            .array
+                            .async_retrieve_chunk_if_exists(&[chunk])
+                            .await
+                            .map_err(|e| {
+                                SessionError::Transport(redact(&format!(
+                                    "reading statistic failed: {e}"
+                                )))
+                            })?
+                            .ok_or_else(|| {
+                                LayoutError::new(
+                                    "statistic",
+                                    format!("missing coordinate chunk {chunk}"),
+                                )
+                            })?;
+                        for label in chunk_labels
+                            .into_iter()
+                            .take((axis.shape.shape[0] - index) as usize)
+                        {
+                            if label.trim().is_empty() || !seen.insert(label.clone()) {
+                                return Err(LayoutError::new(
+                                    "statistic",
+                                    "statistic coordinate contains blank or duplicate labels",
+                                )
+                                .into());
+                            }
+                            labels.push(label);
+                            index += 1;
+                        }
+                    }
+                    Ok::<_, ReaderError>(Some((axis.shape, Arc::<[String]>::from(labels))))
+                } else {
+                    Ok(None)
                 }
-            }
+            };
+            let spatial_fut = async {
+                match predecoded_axes {
+                    Some(axes) => Ok((
+                        crate::array::ArrayShape {
+                            shape: vec![axes.latitude.len() as u64],
+                            dimension_names: vec![lat_name.to_owned()],
+                        },
+                        crate::array::ArrayShape {
+                            shape: vec![axes.longitude.len() as u64],
+                            dimension_names: vec![lon_name.to_owned()],
+                        },
+                        axes.latitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
+                        axes.longitude.iter().map(|(_, v)| *v).collect::<Vec<f64>>(),
+                    )),
+                    None => {
+                        let [(lat_shape, lat_values), (lon_shape, lon_values)] =
+                            read_spatial_axes(&store, stat_selector).await?;
+                        Ok((lat_shape, lon_shape, lat_values, lon_values))
+                    }
+                }
+            };
+            let (init, lead, stat_opt, (lat_shape, lon_shape, lat_values, lon_values)) =
+                tokio::try_join!(init_fut, lead_fut, stat_fut, spatial_fut)?;
+            let (stat_shape_opt, stat_labels_opt) = match stat_opt {
+                Some((s, l)) => (Some(s), Some(l)),
+                None => (None, None),
+            };
+            (
+                init.shape,
+                lead.shape,
+                lat_shape,
+                lon_shape,
+                stat_shape_opt,
+                stat_labels_opt,
+                lat_values,
+                lon_values,
+                None,
+                None,
+                Some(init.array),
+                Some(lead.array),
+            )
         };
-        let (init, lead, statistic_sel, (lat_shape, lon_shape, lat_values, lon_values)) =
-            tokio::try_join!(init_fut, lead_fut, stat_fut, spatial_fut)?;
+
+        let statistic_sel = match (stat_shape_opt.as_ref(), stat_labels_opt.as_ref()) {
+            (Some(shape), Some(labels)) => {
+                let mut indices = Vec::with_capacity(requested_stats.len());
+                for req in &requested_stats {
+                    let pos = labels
+                        .iter()
+                        .position(|l| l == req)
+                        .ok_or_else(|| {
+                            crate::coordinates::CoordinateError::from(
+                                crate::coordinates::SelectionError::StatisticNotFound,
+                            )
+                        })?;
+                    indices.push(pos as u64);
+                }
+                Some((shape.clone(), indices))
+            }
+            _ => None,
+        };
         let mut coordinates = Vec::with_capacity(5);
-        coordinates.push(init.shape);
+        coordinates.push(init_shape.clone());
         let statistic_indices: Vec<u64> = match statistic_sel {
             Some((shape, indices)) => {
                 coordinates.push(shape);
@@ -647,7 +765,7 @@ where
         } else {
             ValidatedAxis::new(&lon_values, Axis::Longitude)?
         };
-        coordinates.extend([lead.shape, lat_shape, lon_shape]);
+        coordinates.extend([lead_shape.clone(), lat_shape.clone(), lon_shape.clone()]);
 
         let variable_count = query.variables.len();
         let var_projected: Vec<bool> = (0..variable_count)
@@ -695,8 +813,40 @@ where
                     .collect::<Vec<_>>(),
             )
         };
+        let read_init_fut = async {
+            match init_values_cached {
+                Some(v) => Ok(v),
+                None => read_i64(init_arr_opt.as_ref().expect("init array present")).await,
+            }
+        };
+        let read_lead_fut = async {
+            match lead_values_cached {
+                Some(v) => Ok(v),
+                None => read_f64(lead_arr_opt.as_ref().expect("lead array present")).await,
+            }
+        };
         let (data_arrays, init_values, lead_values) =
-            tokio::try_join!(open_vars_fut, read_i64(&init.array), read_f64(&lead.array))?;
+            tokio::try_join!(open_vars_fut, read_init_fut, read_lead_fut)?;
+
+        if init_arr_opt.is_some() {
+            if let Some(cache) = query.meta_cache.as_ref().filter(|_| query.meta_cache_bytes > 0) {
+                let mut cached = crate::cache::CachedAxes {
+                    init_shape,
+                    lead_shape,
+                    lat_shape,
+                    lon_shape,
+                    stat_shape: stat_shape_opt,
+                    init_values: Arc::from(init_values.as_slice()),
+                    lead_values: Arc::from(lead_values.as_slice()),
+                    lat_values: Arc::from(lat_values.as_slice()),
+                    lon_values: Arc::from(lon_values.as_slice()),
+                    stat_labels: stat_labels_opt,
+                    weight_bytes: 0,
+                };
+                cached.weight_bytes = cached.estimated_bytes();
+                cache.insert_axes(query.meta_cache_bytes, axes_cache_key, Arc::new(cached));
+            }
+        }
 
         let init_match = select_init_time(&init_values, query.init_micros)?;
         let matched_leads =
@@ -814,19 +964,27 @@ where
             if statistical_layer.is_some() && projected && active_leads > 0 {
                 for (stat_pos, &stat_index) in statistic_indices.iter().enumerate() {
                     let session = repo.session();
+                    let repo_uri_arg = repo_uri.clone();
+                    let snap_arg = snapshot_id.clone();
                     let is_wn3 = repo.is_wn3();
                     let name = data.name.clone();
                     let init_index = init_match.index as u64;
                     let leads = lead_indices.clone();
+                    let meta_cache = query.meta_cache.clone();
+                    let meta_cache_bytes = query.meta_cache_bytes;
                     resolve_set.spawn(async move {
-                        let sources = crate::statistic::resolve_layers(
+                        let sources = crate::statistic::resolve_layers_cached(
                             session.as_ref(),
+                            &repo_uri_arg,
+                            &snap_arg,
                             is_wn3,
                             &name,
                             outer,
                             init_index,
                             stat_index,
                             &leads,
+                            meta_cache.as_ref(),
+                            meta_cache_bytes,
                         )
                         .await?;
                         Ok::<_, ReaderError>((idx, stat_pos, sources))
@@ -1056,13 +1214,52 @@ where
             region_ids: region_ids.to_vec(),
             points: points.to_vec(),
             statistic_labels: requested_stats,
+            statistic_indices,
             emit_statistic_in_batch,
             projected_var_count,
             max_decode_work_bytes,
             projected_buffer_bytes,
             session: Some(repo.session()),
             transport_execution: Some(repo.execution().clone()),
+            tile_cache: query.tile_cache.clone(),
         })
+    }
+
+    /// The (index, value) pairs of the latitude and longitude axes, using Tier 1 cache when enabled.
+    pub async fn read_axes_cached(
+        repo_uri: &str,
+        snapshot_id: &str,
+        store: &Arc<S>,
+        statistic: Option<&str>,
+        meta_cache: Option<&Arc<crate::cache::MetaCache>>,
+        meta_cache_bytes: u64,
+    ) -> Result<GridAxes, ReaderError> {
+        if let Some(cache) = meta_cache.filter(|_| meta_cache_bytes > 0) {
+            let key = crate::cache::Tier1Key::Axes {
+                repo_uri: Arc::from(repo_uri.strip_suffix('/').unwrap_or(repo_uri)),
+                snapshot_id: Arc::from(snapshot_id),
+                statistical: statistic.is_some(),
+            };
+            if let Some(axes) = cache.get_axes(meta_cache_bytes, &key) {
+                return Ok(GridAxes {
+                    latitude: axes
+                        .lat_values
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(i, v)| (i as u64, v))
+                        .collect(),
+                    longitude: axes
+                        .lon_values
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(i, v)| (i as u64, v))
+                        .collect(),
+                });
+            }
+        }
+        Self::read_axes(store, statistic).await
     }
 
     /// The (index, value) pairs of the latitude and longitude axes.
@@ -2052,12 +2249,14 @@ mod tests {
             region_ids: Vec::new(),
             points: Vec::new(),
             statistic_labels: vec!["mean".into()],
+            statistic_indices: vec![0],
             emit_statistic_in_batch: false,
             projected_var_count: 1,
             max_decode_work_bytes: scratch,
             projected_buffer_bytes: scratch,
             session: None,
             transport_execution: None,
+            tile_cache: None,
         };
         let runtime = crate::runtime::DatabaseRuntime::new().unwrap();
         let execution = runtime.begin_execution().unwrap();

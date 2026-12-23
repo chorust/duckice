@@ -51,7 +51,7 @@ typedef struct DuckIceRequest {
     uint64_t projected_var_mask; /* valid when DUCKICE_FLAG_PROJECTED_VARS is set */
     const DuckIceBytes *statistics; /* reserved for multi-statistic reads */
     uint64_t statistic_count;
-    uint64_t meta_cache_bytes; /* 0 uses default; wired in L7 */
+    uint64_t meta_cache_bytes; /* 0 disables in-memory meta cache */
     DuckIceBytes cache_dir; /* {NULL, 0} disables local tile cache */
     uint64_t cache_max_bytes; /* 0 disables local tile cache */
 } DuckIceRequest;
@@ -78,6 +78,15 @@ typedef struct DuckIceError {
     uint32_t reserved;
     DuckIceBytes message;
 } DuckIceError;
+
+typedef struct DuckIceCacheStats {
+    uint64_t entries;
+    uint64_t bytes;
+    uint64_t max_bytes;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+} DuckIceCacheStats;
 
 enum DuckIceAbiVersion {
     DUCKICE_ABI_VERSION = 5,
@@ -159,6 +168,18 @@ void duckice_release_batch(DuckIceScan *scan, const DuckIceBatch *batch);
 void duckice_cancel(DuckIceScan *scan);
 void duckice_close(DuckIceScan *scan);
 void duckice_free_error(DuckIceError *err);
+uint32_t duckice_cache_stats(
+    DuckIceRuntime *runtime,
+    DuckIceBytes cache_dir,
+    uint64_t cache_max_bytes,
+    uint64_t meta_cache_bytes,
+    DuckIceCacheStats *out_meta,
+    DuckIceCacheStats *out_tiles,
+    DuckIceError **err);
+uint32_t duckice_cache_clear(
+    DuckIceRuntime *runtime,
+    DuckIceBytes cache_dir,
+    DuckIceError **err);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -82,8 +82,8 @@ pub(crate) async fn select_many<S: AsyncReadableStorageTraits + 'static>(
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Layer {
-    scale: f32,
-    offset: f32,
+    pub(crate) scale: f32,
+    pub(crate) offset: f32,
 }
 
 impl Default for Layer {
@@ -191,6 +191,160 @@ pub(crate) fn decode_scratch_bytes(_shape: GridShape, points: usize) -> Result<u
     // window + Rust buffers), plus point output slice. Frames declaring larger
     // windows up to WINDOW_LOG (8 MiB) remain accepted by DCtx.
     Ok(STREAM_BUFFER_BYTES + (points as u64) * 4)
+}
+
+/// Resolve every lead's chunk payload with optional Tier 1 `CompactLayerTable`
+/// caching keyed by `(repo_uri, snapshot_id, var_name, init, statistic)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_layers_cached(
+    session: &Session,
+    repo_uri: &str,
+    snapshot_id: &str,
+    is_wn3: bool,
+    var_name: &str,
+    shape: GridShape,
+    init: u64,
+    statistic: u64,
+    leads: &[u64],
+    meta_cache: Option<&Arc<crate::cache::MetaCache>>,
+    meta_cache_bytes: u64,
+) -> Result<Vec<LayerSource>, ReaderError> {
+    if leads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(cache) = meta_cache.filter(|_| meta_cache_bytes > 0) else {
+        return resolve_layers(session, is_wn3, var_name, shape, init, statistic, leads).await;
+    };
+    let key = crate::cache::Tier1Key::LayerTable {
+        repo_uri: Arc::from(repo_uri.strip_suffix('/').unwrap_or(repo_uri)),
+        snapshot_id: Arc::from(snapshot_id),
+        variable: Arc::from(var_name),
+        init_index: init,
+        stat_index: statistic,
+    };
+    let existing = cache.get_layers(meta_cache_bytes, &key);
+    let mut missing = Vec::new();
+    if let Some(table) = &existing {
+        for &lead in leads {
+            if !table.entries.contains_key(&lead) {
+                missing.push(lead);
+            }
+        }
+    } else {
+        missing.extend_from_slice(leads);
+    }
+
+    let make_path = || {
+        IcechunkPath::try_from(format!("/{var_name}").as_str())
+            .map_err(|e| LayoutError::new(var_name, e.to_string()))
+    };
+    let to_source = |lead: u64, entry: &crate::cache::CompactLayerRef| -> Result<LayerSource, ReaderError> {
+        Ok(match entry {
+            crate::cache::CompactLayerRef::Missing => LayerSource::Missing,
+            crate::cache::CompactLayerRef::Inline(b) => LayerSource::Inline(b.clone()),
+            crate::cache::CompactLayerRef::Native { length } => {
+                let coords = [init, statistic, lead, 0, 0]
+                    .into_iter()
+                    .map(|v| u32::try_from(v).map_err(|_| LayoutError::new(var_name, "chunk index overflow")))
+                    .collect::<Result<Vec<u32>, _>>()?;
+                LayerSource::NativeRef {
+                    path: make_path()?,
+                    coords: ChunkIndices(coords),
+                    length: *length,
+                }
+            }
+            crate::cache::CompactLayerRef::Virtual {
+                prefix,
+                suffix,
+                start,
+                end,
+                checksum,
+            } => LayerSource::Virtual {
+                url: format!("{prefix}{suffix}"),
+                range: *start..*end,
+                checksum: checksum.clone(),
+            },
+        })
+    };
+
+    if missing.is_empty() {
+        let table = existing.expect("table present when missing is empty");
+        return leads
+            .iter()
+            .map(|&lead| to_source(lead, &table.entries[&lead]))
+            .collect();
+    }
+
+    let fetched = resolve_layers(session, is_wn3, var_name, shape, init, statistic, &missing).await?;
+    let mut merged = existing
+        .map(|t| (*t.entries).clone())
+        .unwrap_or_default();
+    let mut prefix_interner: Option<Arc<str>> = merged.values().find_map(|entry| {
+        if let crate::cache::CompactLayerRef::Virtual { prefix, .. } = entry {
+            Some(Arc::clone(prefix))
+        } else {
+            None
+        }
+    });
+    for (&lead, src) in missing.iter().zip(fetched.iter()) {
+        let compact = match src {
+            LayerSource::Missing => crate::cache::CompactLayerRef::Missing,
+            LayerSource::Inline(b) => crate::cache::CompactLayerRef::Inline(b.clone()),
+            LayerSource::NativeRef { length, .. } => {
+                crate::cache::CompactLayerRef::Native { length: *length }
+            }
+            LayerSource::Virtual {
+                url,
+                range,
+                checksum,
+            } => {
+                let split = url.rfind('/').map(|i| i + 1).unwrap_or(0);
+                let pref_str = &url[..split];
+                let suf_str = &url[split..];
+                let prefix = match &prefix_interner {
+                    Some(existing_pref) if existing_pref.as_ref() == pref_str => {
+                        Arc::clone(existing_pref)
+                    }
+                    _ => {
+                        let p: Arc<str> = Arc::from(pref_str);
+                        prefix_interner = Some(Arc::clone(&p));
+                        p
+                    }
+                };
+                crate::cache::CompactLayerRef::Virtual {
+                    prefix,
+                    suffix: suf_str.into(),
+                    start: range.start,
+                    end: range.end,
+                    checksum: checksum.clone(),
+                }
+            }
+            #[cfg(test)]
+            LayerSource::StoreFallback { length, .. } => {
+                crate::cache::CompactLayerRef::Native { length: *length }
+            }
+        };
+        merged.insert(lead, compact);
+    }
+    let weight_bytes: u64 = 64
+        + prefix_interner.as_ref().map_or(0, |p| p.len() as u64)
+        + merged
+            .values()
+            .map(crate::cache::CompactLayerRef::estimated_bytes)
+            .sum::<u64>();
+    let entries = Arc::new(merged);
+    cache.insert_layers(
+        meta_cache_bytes,
+        key,
+        Arc::new(crate::cache::CompactLayerTable {
+            entries: Arc::clone(&entries),
+            weight_bytes,
+        }),
+    );
+    leads
+        .iter()
+        .map(|&lead| to_source(lead, &entries[&lead]))
+        .collect()
 }
 
 /// Resolve every lead's chunk payload in a single node lookup and concurrent
@@ -355,6 +509,7 @@ impl ReusableZstdDecoder {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn feed(
         &mut self,
         state: &mut LayerStreamState,
@@ -364,6 +519,7 @@ impl ReusableZstdDecoder {
         execution: &Execution,
         is_cancelled: &impl Fn() -> bool,
         on_large_window: &mut impl FnMut() -> Result<(), ReaderError>,
+        mut band_writer: Option<&mut crate::tile_cache::TileBandWriter>,
     ) -> Result<(), ReaderError> {
         let failure = |message: String| {
             SessionError::Transport(redact(&format!("reading {name} layer failed: {message}")))
@@ -437,6 +593,12 @@ impl ReusableZstdDecoder {
             // Only inspect complete 4-byte f32 samples; carry any 0..3 tail bytes.
             let complete = filled & !3;
             if complete > 0 {
+                if let Some(writer) = band_writer.as_deref_mut() {
+                    if writer.push_raw_bytes(&self.out_buf[..complete]).is_err() {
+                        // Best-effort cache write failure must not abort the query.
+                        band_writer = None;
+                    }
+                }
                 let start = state.emitted_bytes;
                 let end = start + complete;
                 while state.next_point_idx < points.len() {
@@ -520,6 +682,7 @@ impl ReusableZstdDecoder {
             execution,
             is_cancelled,
             on_large_window,
+            None,
         )?;
         self.finish(state, name)
     }
@@ -674,6 +837,7 @@ mod tests {
                     granted += 1;
                     Ok(())
                 },
+                None,
             )
             .unwrap();
         assert_eq!(granted, 1);
@@ -686,6 +850,7 @@ mod tests {
                 &exec,
                 &|| false,
                 &mut || Ok(()),
+                None,
             )
             .is_err());
         decoder.finish(state, "wind").unwrap();

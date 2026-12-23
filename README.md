@@ -109,7 +109,20 @@ A collection ID can then be used as the `source` argument to either read functio
 
 `read_icechunk` accepts `points := STRUCT(id VARCHAR, latitude DOUBLE, longitude DOUBLE)[]` (1–4096 unique non-blank IDs) alongside optional `match := 'nearest' | 'exact'` (default `'nearest'` for `points`, `'exact'` for single-point `latitude`/`longitude`). Nearest matching uses absolute latitude distance and 360° periodic longitude distance (ties select the smaller source index). Stations sharing a grid cell or logical chunk decode once while emitting separate rows with `point_id`, `requested_latitude`, `requested_longitude`, and actual source `latitude`/`longitude`.
 
-Both `read_icechunk` and `read_icechunk_regions` accept `variables := VARCHAR[]` (1–64 names, mutually exclusive with `variable`). Passing `variables` switches the output to a wide schema that replaces `variable`, `units`, and `value` with one nullable `FLOAT` column per requested variable in order, validating all variables against the shared forecast grid and selected statistic (if present) before reading variable chunks. Per-variable chunk/shard shapes may differ. See [specs/002-batch-points-multivariable/contracts/sql-interface.md](specs/002-batch-points-multivariable/contracts/sql-interface.md) for the full schema matrix and reserved column rules.
+Both `read_icechunk` and `read_icechunk_regions` accept `variables := VARCHAR[]` (1–64 names, mutually exclusive with `variable`), `statistics := VARCHAR[]` (1–64 unique labels on 5-D statistical grids, mutually exclusive with `statistic`), and `execution_timeout_sec` (1–86,400 s). Wide projections prune unprojected variables while still validating every declared variable's layout before fetching data blocks (`SELECT count(*)` issues zero variable GETs). For table- or subquery-driven station batches, use `read_icechunk_points(source, (SELECT id, latitude, longitude FROM stations), ...)`.
+
+### Optional caching
+
+DuckIce keeps a bounded 32 MiB per-database immutable metadata cache enabled by default (`duckice_meta_cache_bytes`; set to `0` to disable for cold measurements). `Version::Main` always resolves the live branch tip before consulting caches. To opt in to a persistent local `.ditl` v1 spatial-tile LRU cache (`shuf_zstd1`, CRC32C self-healing, `pread` without `mmap`):
+
+```sql
+SET duckice_cache_dir = '/path/to/duckice-cache';
+SET duckice_cache_max_bytes = 2147483648; -- 2 GiB
+SELECT * FROM duckice_cache_stats();
+PRAGMA duckice_clear_cache;
+```
+
+Leaving `duckice_cache_dir = ''` (default) performs zero disk I/O. `enable_external_access = false` always blocks before any cache lookup. See [specs/002-batch-points-multivariable/contracts/sql-interface.md](specs/002-batch-points-multivariable/contracts/sql-interface.md) for the full schema matrix, cache semantics, and reserved column rules.
 
 ## Scope and constraints
 

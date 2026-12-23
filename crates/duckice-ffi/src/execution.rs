@@ -93,6 +93,7 @@ pub(crate) fn start_transport_execution(
 pub struct DuckIceRuntime {
     pub(crate) database: Arc<DatabaseRuntime>,
     pub(crate) transport: Arc<TransportRuntime>,
+    pub(crate) meta_cache: Arc<duckice_core::cache::MetaCache>,
 }
 
 /// One scan handle. `close` consumes this pointer exactly once as required by
@@ -107,6 +108,7 @@ pub(crate) struct ScanInner {
     pub(crate) execution: Execution,
     pub(crate) database: Arc<DatabaseRuntime>,
     pub(crate) transport: Arc<TransportRuntime>,
+    pub(crate) meta_cache: Arc<duckice_core::cache::MetaCache>,
     state: Mutex<ScanState>,
     changed: Condvar,
     cancel_waiters: Mutex<Vec<Waker>>,
@@ -321,6 +323,7 @@ impl ScanInner {
         execution: Execution,
         database: Arc<DatabaseRuntime>,
         transport: Arc<TransportRuntime>,
+        meta_cache: Arc<duckice_core::cache::MetaCache>,
     ) -> Arc<Self> {
         let (cancelled, _) = watch::channel(false);
         Arc::new(Self {
@@ -328,6 +331,7 @@ impl ScanInner {
             execution,
             database,
             transport,
+            meta_cache,
             state: Mutex::new(ScanState {
                 queue: VecDeque::with_capacity(MAX_BUFFERED_BATCHES),
                 borrowed: None,
@@ -567,9 +571,10 @@ impl DuckIceScan {
         execution: Execution,
         database: Arc<DatabaseRuntime>,
         transport: Arc<TransportRuntime>,
+        meta_cache: Arc<duckice_core::cache::MetaCache>,
     ) -> Self {
         Self {
-            inner: ScanInner::new(request, execution, database, transport),
+            inner: ScanInner::new(request, execution, database, transport, meta_cache),
             next_active: AtomicBool::new(false),
         }
     }
@@ -785,9 +790,11 @@ pub unsafe extern "C" fn duckice_runtime_create(
             ScanError::new(ERROR_RESOURCE, format!("failed to create runtime: {error}"))
         })?;
         let transport = build_transport_runtime()?;
+        let meta_cache = Arc::new(duckice_core::cache::MetaCache::default());
         Ok::<_, ScanError>(DuckIceRuntime {
             database: Arc::new(database),
             transport,
+            meta_cache,
         })
     })) {
         Ok(Ok(runtime)) => {
@@ -851,6 +858,7 @@ pub unsafe extern "C" fn duckice_start(
             execution,
             Arc::clone(&runtime.database),
             Arc::clone(&runtime.transport),
+            Arc::clone(&runtime.meta_cache),
         );
         // The producer is attached before the handle is published so a consumer
         // never observes a scan that cannot make progress.
@@ -1036,6 +1044,94 @@ pub unsafe extern "C" fn duckice_free_error(err: *mut Error) {
     }));
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn duckice_cache_stats(
+    runtime: *mut DuckIceRuntime,
+    cache_dir: crate::abi::Bytes,
+    cache_max_bytes: u64,
+    meta_cache_bytes: u64,
+    out_meta: *mut crate::abi::CacheStats,
+    out_tiles: *mut crate::abi::CacheStats,
+    err: *mut *mut Error,
+) -> u32 {
+    unsafe { initialize_error_output(err) };
+    if runtime.is_null() || out_meta.is_null() || out_tiles.is_null() {
+        return error_status(
+            err,
+            ScanError::internal("runtime and cache stats output pointers are required"),
+        );
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let runtime = unsafe { &*runtime };
+        let dir_bytes = unsafe { cache_dir.as_slice() }
+            .map_err(|e| ScanError::new(ERROR_RESOURCE, format!("invalid cache_dir: {e}")))?;
+        let dir_str = std::str::from_utf8(dir_bytes)
+            .map_err(|_| ScanError::new(ERROR_RESOURCE, "duckice_cache_dir must be valid UTF-8"))?;
+        let meta = runtime.meta_cache.stats(meta_cache_bytes);
+        let tiles = duckice_core::tile_cache::stats_for_dir(
+            std::path::Path::new(dir_str),
+            cache_max_bytes,
+            &runtime.meta_cache.tile_counters,
+        )
+        .map_err(|msg| ScanError::new(ERROR_RESOURCE, msg))?;
+        unsafe {
+            *out_meta = crate::abi::CacheStats {
+                entries: meta.entries,
+                bytes: meta.bytes,
+                max_bytes: meta.max_bytes,
+                hits: meta.hits,
+                misses: meta.misses,
+                evictions: meta.evictions,
+            };
+            *out_tiles = crate::abi::CacheStats {
+                entries: tiles.entries,
+                bytes: tiles.bytes,
+                max_bytes: tiles.max_bytes,
+                hits: tiles.hits,
+                misses: tiles.misses,
+                evictions: tiles.evictions,
+            };
+        }
+        Ok::<_, ScanError>(())
+    }));
+    match result {
+        Ok(Ok(())) => crate::abi::STATUS_OK,
+        Ok(Err(error)) => error_status(err, error),
+        Err(_) => error_status(err, ScanError::internal("panic reading cache stats")),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn duckice_cache_clear(
+    runtime: *mut DuckIceRuntime,
+    cache_dir: crate::abi::Bytes,
+    err: *mut *mut Error,
+) -> u32 {
+    unsafe { initialize_error_output(err) };
+    if runtime.is_null() {
+        return error_status(err, ScanError::internal("runtime pointer is required"));
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let runtime = unsafe { &*runtime };
+        let dir_bytes = unsafe { cache_dir.as_slice() }
+            .map_err(|e| ScanError::new(ERROR_RESOURCE, format!("invalid cache_dir: {e}")))?;
+        let dir_str = std::str::from_utf8(dir_bytes)
+            .map_err(|_| ScanError::new(ERROR_RESOURCE, "duckice_cache_dir must be valid UTF-8"))?;
+        runtime.meta_cache.clear();
+        duckice_core::tile_cache::clear_cache_dir(
+            std::path::Path::new(dir_str),
+            &runtime.meta_cache.tile_counters,
+        )
+        .map_err(|msg| ScanError::new(ERROR_RESOURCE, msg))?;
+        Ok::<_, ScanError>(())
+    }));
+    match result {
+        Ok(Ok(())) => crate::abi::STATUS_OK,
+        Ok(Err(error)) => error_status(err, error),
+        Err(_) => error_status(err, ScanError::internal("panic clearing cache")),
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -1109,6 +1205,7 @@ mod tests {
             database.begin_execution().expect("execution"),
             Arc::clone(database),
             transport,
+            Arc::new(duckice_core::cache::MetaCache::default()),
         )
     }
 

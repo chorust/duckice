@@ -10,6 +10,7 @@
 
 pub mod array;
 pub mod blocks;
+pub mod cache;
 pub mod catalog;
 pub mod coordinates;
 pub mod geometry;
@@ -19,6 +20,7 @@ pub mod request;
 pub mod runtime;
 pub mod session;
 mod statistic;
+pub mod tile_cache;
 pub mod transport;
 pub mod wkb;
 
