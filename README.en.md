@@ -16,11 +16,11 @@ duckice is a read-only DuckDB extension (Rust core + thin C++ layer) for queryin
 - **Wide multi-variable reads and projection pushdown**: `variables := [...]` scans 1–64 same-grid float32 variables in one wide table. `read_icechunk` and `read_icechunk_regions` enable `projection_pushdown`: unprojected columns skip buffer allocation and chunk GETs while still validating every declared variable's layout (`SELECT count(*)` issues 0 variable chunk GETs).
 - **Planar multi-region reads**: `read_icechunk_regions` accepts 1–4096 unique 2D Polygon or MultiPolygon WKB regions in `grid_lonlat` using planar `covers` semantics (outer and hole boundaries included, hole interiors excluded). Overlapping regions emit separate `region_id` rows while sharing decoded chunks. GEOS 3.14.1 is statically linked; no external spatial extension is required for reading.
 - **Opt-in STAC discovery**: `icechunk_catalog` and `icechunk_variables` read only the supplied STAC catalog without opening an Icechunk repository. Resolved collection IDs can then be passed as `source` with the same `catalog_url`.
-- **Bounded streaming execution**: `execution_timeout_sec` (1–86,400 s, default 300 s) bounds query execution time. The current branch (`feat/wn3-track-a-speedup`) adds split HTTP pools, 1-GET Icechunk v2 opens, a continuous streaming ring buffer, and direct streaming Zstd decode—eliminating OOMs on 0.05° WN3 multi-region reads.
-- **Two-level RAM metadata cache and opt-in local tile cache (current branch)**: a bounded 32 MiB per-database immutable RAM metadata cache (`duckice_meta_cache_bytes`) is enabled by default, plus an opt-in local `.ditl` v1 spatial-tile LRU cache (`shuf_zstd1`, CRC32C self-healing, lock-free `pread` without `mmap`, `flock` eviction).
+- **Bounded streaming execution**: `execution_timeout_sec` (1–86,400 s, default 300 s) bounds query execution time. Starting in `v0.4.0`, split HTTP pools, 1-GET Icechunk v2 opens, a continuous streaming ring buffer, and direct streaming Zstd decode eliminate OOMs on 0.05° WN3 multi-region reads.
+- **Two-level RAM metadata cache and opt-in local tile cache**: a bounded 32 MiB per-database immutable RAM metadata cache (`duckice_meta_cache_bytes`) is enabled by default, plus an opt-in local `.ditl` v1 spatial-tile LRU cache (`shuf_zstd1`, CRC32C self-healing, lock-free `pread` without `mmap`, `flock` eviction).
 - **Security and freshness guarantees**: `enable_external_access = false` always rejects before any memory or local tile cache lookup. `Version::Main` always resolves the live branch tip remotely. External virtual chunk reads are restricted to the WN3 origin `https://google-weathernext3.r2.dynamical.org` and HTTPS prefix `https://wn.dynamical.org/chunks/`.
 
-> **Release status note**: [GitHub Release `v0.3.2`](https://github.com/chorust/duckice/releases/tag/v0.3.2) (`linux_arm64`) ships WeatherNext 3 reads, `execution_timeout_sec`, single/multi-variable reads, and inline `points`. Features added on `feat/wn3-track-a-speedup` (`0c9828a`)—`read_icechunk_points`, `statistics[]`, projection pushdown, split HTTP pools/streaming Zstd, inverted binary GEOS region matching, and the 32 MiB RAM / `.ditl` v1 tile caches—are not yet tagged in a release.
+> **Release status note**: [GitHub Release `v0.4.0`](https://github.com/chorust/duckice/releases/tag/v0.4.0) (`linux_arm64`) ships WeatherNext 3 reads, `execution_timeout_sec`, single/multi-variable reads, inline `points`, `read_icechunk_points`, `statistics[]`, projection pushdown, split HTTP pools/streaming Zstd, inverted binary GEOS region matching, and the 32 MiB RAM / `.ditl` v1 tile caches.
 
 ## Install
 
@@ -35,15 +35,15 @@ SELECT version();
 PRAGMA platform;
 ```
 
-From [DuckIce v0.3.2](https://github.com/chorust/duckice/releases/tag/v0.3.2), download `SHA256SUMS` and the ZIP matching your DuckDB version (example for DuckDB v2.0.1 / Linux ARM64):
+From [DuckIce v0.4.0](https://github.com/chorust/duckice/releases/tag/v0.4.0), download `SHA256SUMS` and the ZIP matching your DuckDB version (example for DuckDB v2.0.1 / Linux ARM64):
 
 ```sh
 sha256sum --ignore-missing --check SHA256SUMS
-unzip duckice-v0.3.2-duckdb-v2.0.1-linux_arm64.zip
+unzip duckice-v0.4.0-duckdb-v2.0.1-linux_arm64.zip
 duckdb -unsigned -c "LOAD './duckice.duckdb_extension';"
 ```
 
-GitHub binaries are unsigned; load only trusted artifacts and start DuckDB with `-unsigned`. Binaries are not interchangeable across DuckDB versions or platforms. To use features from the current branch, build from source under [Dev](#dev).
+GitHub binaries are unsigned; load only trusted artifacts and start DuckDB with `-unsigned`. Binaries are not interchangeable across DuckDB versions or platforms. To test unreleased changes or debug locally, build from source under [Dev](#dev).
 
 ## Usage
 
@@ -72,7 +72,7 @@ Confirmed missing values remain in the output as `NULL`. Use DuckDB's `COPY` to 
 
 ### WeatherNext 3 5D statistical forecasts
 
-For Dynamical WeatherNext 3 (WN3) collections, pass `statistic` with an exact label (`mean`, `p10`, `p25`, `p50`, `p75`, or `p90`), or `statistics := [...]` on the current branch to scan multiple statistics in one call. Both append a `statistic VARCHAR` column. Omit them for 4D forecasts such as GFS. An absent or unknown statistic on WN3 fails before reading variable chunks.
+For Dynamical WeatherNext 3 (WN3) collections, pass `statistic` with an exact label (`mean`, `p10`, `p25`, `p50`, `p75`, or `p90`), or `statistics := [...]` to scan multiple statistics in one call. Both append a `statistic VARCHAR` column. Omit them for 4D forecasts such as GFS. An absent or unknown statistic on WN3 fails before reading variable chunks.
 
 ```sql
 SELECT valid_time, latitude, longitude, statistic, value, units
@@ -121,7 +121,7 @@ FROM read_icechunk(
 ORDER BY point_id, valid_time;
 ```
 
-For table- or subquery-driven station batches on the current branch, use the standalone single-overload `read_icechunk_points` (input table must have exactly 3 columns positioned as `(VARCHAR, DOUBLE, DOUBLE)`, with any column names):
+For table- or subquery-driven station batches, use the standalone single-overload `read_icechunk_points` (input table must have exactly 3 columns positioned as `(VARCHAR, DOUBLE, DOUBLE)`, with any column names):
 
 ```sql
 SELECT point_id, valid_time, statistic, value
@@ -162,7 +162,7 @@ FROM icechunk_variables(
 
 A collection ID can then be passed as `source` with the same explicit `catalog_url`. Direct repository URLs and collection IDs cannot be combined with `catalog_url`. Catalog metadata is advisory; actual snapshots and layouts are validated on read.
 
-### Optional caching (current branch)
+### Optional caching
 
 DuckIce keeps a bounded 32 MiB per-database immutable RAM metadata cache enabled by default (`duckice_meta_cache_bytes`; set to `0` to disable for cold measurements). `Version::Main` always resolves the live branch tip remotely and never caches `/repo` or variable chunks. To opt in to persistent local spatial-tile caching (`.ditl` v1 LRU; empty default performs zero disk I/O):
 
@@ -177,11 +177,11 @@ PRAGMA duckice_clear_cache;
 
 ## Performance
 
-Measured on Linux ARM64 against live Dynamical WeatherNext 3 snapshots (`15d-0.1°` `D3ERK9HN9P2DR69XSN00` and `15d-0.05°` `3GVWSA7HKNCMMCCZBJ60`), comparing `v0.3.2` (`9fe9ebb`) to `feat/wn3-track-a-speedup` (`0c9828a`). Outputs matched bit-for-bit across all comparable runs. Actual timings depend on WAN bandwidth and local NVMe throughput.
+Measured on Linux ARM64 against live Dynamical WeatherNext 3 snapshots (`15d-0.1°` `D3ERK9HN9P2DR69XSN00` and `15d-0.05°` `3GVWSA7HKNCMMCCZBJ60`), comparing `v0.3.2` (`9fe9ebb`) to `v0.4.0` (core implementation `0c9828a`). Outputs matched bit-for-bit across all comparable runs. Actual timings depend on WAN bandwidth and local NVMe throughput.
 
 ### Tier A cold remote (`duckice_meta_cache_bytes = 0, duckice_cache_dir = ''`)
 
-| Query | `v0.3.2` (`9fe9ebb`) | `0c9828a` | Speedup | Reqs (Old → New) | Peak buffer (Old → New) |
+| Query | `v0.3.2` (`9fe9ebb`) | `v0.4.0` (`0c9828a`) | Speedup | Reqs (Old → New) | Peak buffer (Old → New) |
 |---|---:|---:|---:|---:|---:|
 | `0.1°` empty 1 var | `6.113s` | **`4.206s`** | **1.45×** | 14 → **11** | 386 B → 386 B |
 | `0.1°` 1 pt, 1 lead / 1 var | `13.599s` | **`11.593s`** | **1.17×** | 17 → 18 | 31.0 → **25.4 MiB** |
@@ -208,7 +208,7 @@ Measured on Linux ARM64 against live Dynamical WeatherNext 3 snapshots (`15d-0.1
 
 Cold populate overhead: `0.1°` 24 lead moved from `25.963s` to `27.354s` (`+1.39s` / `+5.4%`, `430.16 MiB` across 24 `.ditl` files, `42.1 MiB` peak buffer); `0.05°` 4 lead stored `204.38 MiB` across 4 `.ditl` files (`28.1 MiB` peak buffer). Subsequent interactive queries on the same `init_time` targeting **brand-new stations, tables, bboxes, or regions** issued `0` HTTP requests and `0 B` fetched:
 
-| Warm query (release build) | `v0.3.2` (`9fe9ebb`) | `0c9828a` | Reqs / bytes | Speedup vs baseline |
+| Warm query (release build) | `v0.3.2` (`9fe9ebb`) | `v0.4.0` (`0c9828a`) | Reqs / bytes | Speedup vs baseline |
 |---|---:|---:|---|---:|
 | `0.1°` brand-new pt (`xian`), 1 lead | `16.069s` | **`2.47 ms`** | `0` / `0 B` | **6,506×** |
 | `0.1°` brand-new pt (`tokyo`), 24 lead | `48.500s` | **`5.10 ms`** | `0` / `0 B` | **9,510×** |

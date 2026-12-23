@@ -16,11 +16,11 @@ duckice 是一个只读 DuckDB 扩展（Rust + C++ 薄层），直接查询版�
 - **多变量宽表与投影下推**：`variables := [...]` 支持 1–64 个同网格 float32 变量宽表扫描。`read_icechunk` 与 `read_icechunk_regions` 已启用 `projection_pushdown`：未投影列不分配缓冲、不抓取数据块，但仍先校验全部声明变量的布局（`SELECT count(*)` 发出 0 次变量块 GET）。
 - **多区域平面覆盖读取**：`read_icechunk_regions` 接受 1–4096 个标准二维 Polygon / MultiPolygon WKB（`grid_lonlat`），按平面 `covers` 语义包含外环与洞边界、排除洞内部；重叠区域保留独立 `region_id` 行并共享解码。静态链接 GEOS 3.14.1，无需额外加载空间扩展执行读取。
 - **显式 STAC 目录发现**：按需调用 `icechunk_catalog` 和 `icechunk_variables`，只读指定 STAC 目录而不打开 Icechunk 仓库；也可将集合 ID 配合 `catalog_url` 传给读取函数。
-- **可控资源与流式执行**：`execution_timeout_sec`（1–86,400 s，默认 300 s）限制单次执行时长；当前分支（`feat/wn3-track-a-speedup`）采用分离 HTTP 连接池、Icechunk v2 单 GET 打开、连续流式环缓冲与直接流式 Zstd 解码，消除 0.05° WN3 多区域读取的 OOM 问题。
-- **两级内存缓存与可选本地瓦片缓存（当前分支）**：默认启用每数据库实例 32 MiB 不可变内存元数据缓存（`duckice_meta_cache_bytes`）；另提供默认关闭的本地 `.ditl` v1 空间瓦片 LRU 缓存（`shuf_zstd1`、`crc32c` 自愈、无 `mmap` 的 `pread`、`flock` 淘汰）。
+- **可控资源与流式执行**：`execution_timeout_sec`（1–86,400 s，默认 300 s）限制单次执行时长；自 `v0.4.0` 起采用分离 HTTP 连接池、Icechunk v2 单 GET 打开、连续流式环缓冲与直接流式 Zstd 解码，消除 0.05° WN3 多区域读取的 OOM 问题。
+- **两级内存缓存与可选本地瓦片缓存**：默认启用每数据库实例 32 MiB 不可变内存元数据缓存（`duckice_meta_cache_bytes`）；另提供默认关闭的本地 `.ditl` v1 空间瓦片 LRU 缓存（`shuf_zstd1`、`crc32c` 自愈、无 `mmap` 的 `pread`、`flock` 淘汰）。
 - **安全与访问控制**：`enable_external_access = false` 始终在任何内存或本地瓦片缓存查询前拒绝请求；`main` 分支永远先向远端解析实时指针。外部虚拟块读取仅限 WN3 仓库源 `https://google-weathernext3.r2.dynamical.org` 与前缀 `https://wn.dynamical.org/chunks/`。
 
-> **版本范围说明**：[GitHub Release `v0.3.2`](https://github.com/chorust/duckice/releases/tag/v0.3.2)（`linux_arm64`）已包含 WeatherNext 3 读取、`execution_timeout_sec`、单/多变量与 `points` 批量读取。`read_icechunk_points`、`statistics[]`、投影下推、分离连接池/流式 Zstd 管线、反转二进制 GEOS 区域匹配，以及 32 MiB 内存元数据缓存 / `.ditl` v1 瓦片缓存位于当前开发分支 `feat/wn3-track-a-speedup`（`0c9828a`），尚未打 tag 发布。
+> **版本范围说明**：[GitHub Release `v0.4.0`](https://github.com/chorust/duckice/releases/tag/v0.4.0)（`linux_arm64`）已包含 WeatherNext 3 读取、`execution_timeout_sec`、单/多变量与 `points` 批量读取，以及 `read_icechunk_points`、`statistics[]`、投影下推、分离连接池/流式 Zstd 管线、反转二进制 GEOS 区域匹配和 32 MiB 内存元数据缓存 / `.ditl` v1 瓦片缓存。
 
 ## Install
 
@@ -35,15 +35,15 @@ SELECT version();
 PRAGMA platform;
 ```
 
-从 [DuckIce v0.3.2](https://github.com/chorust/duckice/releases/tag/v0.3.2) 下载 `SHA256SUMS` 与版本匹配的 ZIP 包（下例为 DuckDB v2.0.1 / Linux ARM64）：
+从 [DuckIce v0.4.0](https://github.com/chorust/duckice/releases/tag/v0.4.0) 下载 `SHA256SUMS` 与版本匹配的 ZIP 包（下例为 DuckDB v2.0.1 / Linux ARM64）：
 
 ```sh
 sha256sum --ignore-missing --check SHA256SUMS
-unzip duckice-v0.3.2-duckdb-v2.0.1-linux_arm64.zip
+unzip duckice-v0.4.0-duckdb-v2.0.1-linux_arm64.zip
 duckdb -unsigned -c "LOAD './duckice.duckdb_extension';"
 ```
 
-GitHub 产物未签名，请只加载可信来源，并以 `duckdb -unsigned` 启动。扩展二进制不跨 DuckDB 版本或平台通用；若需当前分支功能或本地调试，请按 [Dev](#dev) 从源码构建。
+GitHub 产物未签名，请只加载可信来源，并以 `duckdb -unsigned` 启动。扩展二进制不跨 DuckDB 版本或平台通用；若需本地调试或未发布改动，请按 [Dev](#dev) 从源码构建。
 
 ## Usage
 
@@ -72,7 +72,7 @@ ORDER BY lead_time_sec;
 
 ### WeatherNext 3 五维统计预报
 
-对于 Dynamical WeatherNext 3（WN3）集合，通过 `statistic` 选择单个统计量标签（`mean`、`p10`、`p25`、`p50`、`p75`、`p90`），或在当前分支通过 `statistics := [...]` 一次扫描多个统计量。传入任一参数时输出末尾追加 `statistic VARCHAR`；四维预报（如 GFS）无需传入。WN3 上省略或传入未知统计量会在读取变量数据块前失败。
+对于 Dynamical WeatherNext 3（WN3）集合，通过 `statistic` 选择单个统计量标签（`mean`、`p10`、`p25`、`p50`、`p75`、`p90`），或通过 `statistics := [...]` 一次扫描多个统计量。传入任一参数时输出末尾追加 `statistic VARCHAR`；四维预报（如 GFS）无需传入。WN3 上省略或传入未知统计量会在读取变量数据块前失败。
 
 ```sql
 SELECT valid_time, latitude, longitude, statistic, value, units
@@ -121,7 +121,7 @@ FROM read_icechunk(
 ORDER BY point_id, valid_time;
 ```
 
-站点来自 SQL 表或子查询时，使用当前分支的独立单重载函数 `read_icechunk_points`（输入表须恰好 3 列，按位置类型为 `(VARCHAR, DOUBLE, DOUBLE)`，列名不限）：
+站点来自 SQL 表或子查询时，使用独立单重载函数 `read_icechunk_points`（输入表须恰好 3 列，按位置类型为 `(VARCHAR, DOUBLE, DOUBLE)`，列名不限）：
 
 ```sql
 SELECT point_id, valid_time, statistic, value
@@ -162,7 +162,7 @@ FROM icechunk_variables(
 
 随后可将 `collection_id` 作为 `source` 并传入同一 `catalog_url` 调用读取函数。直连仓库 URL 与集合 ID 不能同时携带 `catalog_url`。目录元数据仅作提示，实际快照与布局以读取时校验为准。
 
-### 可选缓存配置（当前分支）
+### 可选缓存配置
 
 每数据库实例默认启用 32 MiB 不可变内存元数据缓存（`duckice_meta_cache_bytes`；设 `0` 可关闭以做冷启动计量）。`Version::Main` 永远先向远端解析实时分支指针，绝不缓存 `/repo` 或变量数据块。需要持久化本地空间瓦片缓存时，显式指定目录以启用 `.ditl` v1 LRU 缓存（默认空字符串保证零磁盘 I/O）：
 
@@ -177,11 +177,11 @@ PRAGMA duckice_clear_cache;
 
 ## Performance
 
-以下数据在 Linux ARM64 上针对实时 Dynamical WeatherNext 3 快照（`15d-0.1°` `D3ERK9HN9P2DR69XSN00` 与 `15d-0.05°` `3GVWSA7HKNCMMCCZBJ60`）实测，对比基线 `v0.3.2`（`9fe9ebb`）与当前分支 `feat/wn3-track-a-speedup`（`0c9828a`）。输出数值与浮点校验位完全一致。实际耗时取决于出口带宽与本地 NVMe 性能。
+以下数据在 Linux ARM64 上针对实时 Dynamical WeatherNext 3 快照（`15d-0.1°` `D3ERK9HN9P2DR69XSN00` 与 `15d-0.05°` `3GVWSA7HKNCMMCCZBJ60`）实测，对比基线 `v0.3.2`（`9fe9ebb`）与 `v0.4.0`（核心实现 `0c9828a`）。输出数值与浮点校验位完全一致。实际耗时取决于出口带宽与本地 NVMe 性能。
 
 ### Tier A 冷远端（`duckice_meta_cache_bytes = 0, duckice_cache_dir = ''`）
 
-| 查询场景 | `v0.3.2` (`9fe9ebb`) | `0c9828a` | 加速比 | 请求数（旧 → 新） | 峰值缓冲（旧 → 新） |
+| 查询场景 | `v0.3.2` (`9fe9ebb`) | `v0.4.0` (`0c9828a`) | 加速比 | 请求数（旧 → 新） | 峰值缓冲（旧 → 新） |
 |---|---:|---:|---:|---:|---:|
 | `0.1°` 空命中 1 var | `6.113s` | **`4.206s`** | **1.45×** | 14 → **11** | 386 B → 386 B |
 | `0.1°` 单点 1 lead / 1 var | `13.599s` | **`11.593s`** | **1.17×** | 17 → 18 | 31.0 → **25.4 MiB** |
@@ -208,7 +208,7 @@ PRAGMA duckice_clear_cache;
 
 冷写开销：`0.1°` 24 lead 从 `25.963s` 变为 `27.354s`（`+1.39s` / `+5.4%`，落盘 `430.16 MiB` / 24 文件，峰值缓冲 `42.1 MiB`）；`0.05°` 4 lead 落盘 `204.38 MiB` / 4 文件（峰值缓冲 `28.1 MiB`）。同一 `init_time` 下查询**全新站点、站点表、矩形或多区域**时，远端请求为 `0`、`fetch_bytes = 0 B`：
 
-| 温缓存查询（release 构建） | `v0.3.2` (`9fe9ebb`) | `0c9828a` | 远端请求 / 字节 | 对比基线加速 |
+| 温缓存查询（release 构建） | `v0.3.2` (`9fe9ebb`) | `v0.4.0` (`0c9828a`) | 远端请求 / 字节 | 对比基线加速 |
 |---|---:|---:|---|---:|
 | `0.1°` 全新单点（`xian`），1 lead | `16.069s` | **`2.47 ms`** | `0` / `0 B` | **6,506×** |
 | `0.1°` 全新单点（`tokyo`），24 lead | `48.500s` | **`5.10 ms`** | `0` / `0 B` | **9,510×** |
