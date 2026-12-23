@@ -140,7 +140,7 @@ def main() -> int:
                 "variable := 'temperature_2m', init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', "
                 "lead_hours := 4, region_crs := 'grid_lonlat', regions := [" + region_sql + "])"
             )
-            body_query = f"SELECT count(*) FROM (({selection}) UNION ALL ({selection}))" if repeat_reads else f"SELECT count(*) FROM ({selection})"
+            body_query = f"SELECT count(value) FROM (({selection}) UNION ALL ({selection}))" if repeat_reads else f"SELECT count(value) FROM ({selection})"
             sql = (
                 "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; "
                 f"LOAD '{os.path.abspath(EXT)}'; " + body_query

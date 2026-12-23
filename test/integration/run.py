@@ -43,6 +43,7 @@ PLANNED_OFFLINE_TESTS: List[Tuple[str, str, str]] = [
     ("test/integration/resource_limits.py", "T045", "Concurrency, timeout, memory budget, queue cancellation"),
     ("test/sql/batch_multivar.test", "002-T010", "002 offline DESCRIBE, PREPARE, and bind-time validation"),
     ("test/integration/batch_multivar.py", "002-T010", "002 batch points, wide multivariable, reuse, and cancellation"),
+    ("test/integration/l5_pushdown_and_batch.py", "L5", "Projection pushdown, multi-statistic, and read_icechunk_points"),
 ]
 
 PLANNED_ONLINE_TESTS: List[Tuple[str, str, str]] = [

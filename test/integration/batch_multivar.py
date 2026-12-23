@@ -193,12 +193,12 @@ def verify_budget(path, init):
         common = f"'{server.base_url}/objects', snapshot_id := '{snapshot}', init_time := {init}"
         # 4096 stations x 512 leads x 64 FLOATs exceeds 128 MiB on values alone.
         points = "list_transform(range(4096), lambda i: struct_pack(id := i::VARCHAR, latitude := 0.0, longitude := 0.0))"
-        for label, selection, message in (
-            ("combined task budget", f"variables := {variables[:9]}, lead_hours := 15, bbox := [-64, -64, 63, 63]", "budget"),
-            ("wide result budget", f"variables := {variables}, lead_hours := 511, points := {points}", "would require"),
+        for label, projection, selection, message in (
+            ("combined task budget", ", ".join(f"count({v})" for v in variables[:9]), f"variables := {variables[:9]}, lead_hours := 15, bbox := [-64, -64, 63, 63]", "budget"),
+            ("wide result budget", ", ".join(f"count({v})" for v in variables), f"variables := {variables}, lead_hours := 511, points := {points}", "would require"),
         ):
             server.reset_logs()
-            err = run_expect_error(f"SELECT count(*) FROM read_icechunk({common}, {selection});")
+            err = run_expect_error(f"SELECT {projection} FROM read_icechunk({common}, {selection});")
             check(f"{label} returns resource", "Out of Range" in err and message in err.lower(), err)
             check(f"{label} sends zero variable GETs",
                   not any(log.method == "GET" and log.object_name in data_chunks for log in server.logs))
@@ -486,10 +486,10 @@ def main() -> int:
         )
         check("single-point match='nearest' resolves to (0.0, -180.0)", rows == ["0.0,-180.0"], str(rows))
 
-        # 4. Chunk & byte reuse for batch stations vs single station
+        # 4. Chunk & byte reuse for batch stations vs single station (project value so L5a fetches chunks).
         server.reset_logs()
         rows_1, stderr_1 = run_sql(
-            f"SELECT count(*) FROM read_icechunk('{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
+            f"SELECT count(value) FROM read_icechunk('{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
             f"init_time := {init}, lead_hours := 1, "
             f"points := [struct_pack(id := 'a', latitude := 0.1, longitude := -179.9)]);"
         )
@@ -498,7 +498,7 @@ def main() -> int:
 
         server.reset_logs()
         rows_2, stderr_2 = run_sql(
-            f"SELECT count(*) FROM read_icechunk('{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
+            f"SELECT count(value) FROM read_icechunk('{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
             f"init_time := {init}, lead_hours := 1, "
             f"points := ["
             f"struct_pack(id := 'a', latitude := 0.1, longitude := -179.9), "
@@ -517,7 +517,7 @@ def main() -> int:
         # Same chunk, different grid cell: (-180.0, 0.0) and (-179.0, 1.0) are both in chunk [0,0,0,0]
         server.reset_logs()
         rows_same_chunk, stderr_sc = run_sql(
-            f"SELECT count(*) FROM read_icechunk('{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
+            f"SELECT count(value) FROM read_icechunk('{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
             f"init_time := {init}, lead_hours := 1, "
             f"points := ["
             f"struct_pack(id := 'a', latitude := 0.0, longitude := -180.0), "
@@ -535,7 +535,7 @@ def main() -> int:
         # Distant stations in different chunks decode twice and transfer more bytes
         server.reset_logs()
         rows_far, stderr_far = run_sql(
-            f"SELECT count(*) FROM read_icechunk('{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
+            f"SELECT count(value) FROM read_icechunk('{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
             f"init_time := {init}, lead_hours := 1, "
             f"points := ["
             f"struct_pack(id := 'west', latitude := 2.0, longitude := -180.0), "

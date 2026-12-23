@@ -51,7 +51,7 @@ def query_rows_sql(source: str, snapshot: str) -> str:
 def query_sql(source: str, snapshot: str | None) -> str:
     snapshot_arg = f"snapshot_id := '{snapshot}', " if snapshot is not None else ""
     return (
-        "SELECT count(*) FROM read_icechunk("
+        "SELECT count(value) FROM read_icechunk("
         f"'{source}', {snapshot_arg}variable := 'temperature_2m', "
         "init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours := 4, "
         "latitude := 0.0, longitude := 0.0)"
@@ -319,7 +319,7 @@ def main() -> int:
             os.environ["ICECHUNK_TLS_CA_FILE"] = str(variant_server.ca_certificate_path)
             variant_conn = connect(EXT)
             if variant_name == "legal_missing_chunk":
-                sparse_sql = query_sql(variant_server.base_url + "/objects", variant["snapshot_id"]).replace("SELECT count(*)", "SELECT count(*), count(value)")
+                sparse_sql = query_sql(variant_server.base_url + "/objects", variant["snapshot_id"]).replace("SELECT count(value)", "SELECT count(*), count(value)")
                 sparse_counts = variant_conn.execute(sparse_sql).fetchone()
                 check("legal missing shard reads as declared fill-value NULLs", sparse_counts == (8, 4), f"rows_and_values={sparse_counts}")
             elif variant_name in {"plain_b4", "sharded_b4_index_start", "multi_chunk_shard"}:

@@ -19,14 +19,28 @@ use crate::reader::{ReaderError, StatisticalPoint, MAX_DECODE_BUFFER_BYTES};
 use crate::runtime::Execution;
 use crate::session::{redact, SessionError};
 
+#[cfg(test)]
 pub(crate) async fn select<S: AsyncReadableStorageTraits + 'static>(
     store: Arc<S>,
     requested: &str,
 ) -> Result<(ArrayShape, u64), ReaderError> {
+    let (shape, indices) = select_many(store, &[requested.to_owned()]).await?;
+    Ok((shape, indices[0]))
+}
+
+pub(crate) async fn select_many<S: AsyncReadableStorageTraits + 'static>(
+    store: Arc<S>,
+    requested: &[String],
+) -> Result<(ArrayShape, Vec<u64>), ReaderError> {
+    if requested.is_empty() {
+        return Err(
+            LayoutError::new("statistic", "at least one statistic label is required").into(),
+        );
+    }
     let axis = open_coordinate(store, "statistic").await?;
     let mut seen = std::collections::HashSet::new();
-    let mut selected = None;
-    let mut index = 0;
+    let mut positions = std::collections::HashMap::with_capacity(axis.shape.shape[0] as usize);
+    let mut index = 0u64;
     for chunk in 0..axis.array.chunk_grid_shape()[0] {
         let labels: Vec<String> = axis
             .array
@@ -43,20 +57,25 @@ pub(crate) async fn select<S: AsyncReadableStorageTraits + 'static>(
             .into_iter()
             .take((axis.shape.shape[0] - index) as usize)
         {
-            if label == requested {
-                selected = Some(index);
-            }
-            if label.trim().is_empty() || !seen.insert(label) {
+            if label.trim().is_empty() || !seen.insert(label.clone()) {
                 return Err(
                     LayoutError::new("statistic", "labels must be non-blank and unique").into(),
                 );
             }
+            positions.insert(label, index);
             index += 1;
         }
     }
-    let selected = selected
-        .ok_or(crate::coordinates::SelectionError::StatisticNotFound)
-        .map_err(crate::coordinates::CoordinateError::from)?;
+    let mut selected = Vec::with_capacity(requested.len());
+    for label in requested {
+        let Some(&idx) = positions.get(label) else {
+            return Err(crate::coordinates::CoordinateError::from(
+                crate::coordinates::SelectionError::StatisticNotFound,
+            )
+            .into());
+        };
+        selected.push(idx);
+    }
     Ok((axis.shape, selected))
 }
 

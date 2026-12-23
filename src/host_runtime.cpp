@@ -159,6 +159,15 @@ BoundRequest::BoundRequest(const DuckIceRequest &request_p) : BoundRequest() {
 	if (request_p.statistic.len > 0 && request_p.statistic.ptr) {
 		statistic.assign(reinterpret_cast<const char *>(request_p.statistic.ptr), request_p.statistic.len);
 	}
+	statistics.reserve(request_p.statistic_count);
+	for (uint64_t i = 0; i < request_p.statistic_count; i++) {
+		const DuckIceBytes &entry = request_p.statistics[i];
+		std::string label;
+		if (entry.len > 0 && entry.ptr) {
+			label.assign(reinterpret_cast<const char *>(entry.ptr), entry.len);
+		}
+		statistics.push_back(std::move(label));
+	}
 	request = request_p;
 	RebindPointers();
 }
@@ -176,6 +185,7 @@ BoundRequest &BoundRequest::operator=(BoundRequest &&other) noexcept {
 	regions = std::move(other.regions);
 	points = std::move(other.points);
 	statistic = std::move(other.statistic);
+	statistics = std::move(other.statistics);
 	request = other.request;
 	RebindPointers();
 	return *this;
@@ -222,6 +232,16 @@ void BoundRequest::RebindPointers() {
 	}
 	request.points = point_records.empty() ? nullptr : point_records.data();
 	request.point_count = point_records.size();
+	statistic_records.clear();
+	statistic_records.reserve(statistics.size());
+	for (auto &label : statistics) {
+		DuckIceBytes record;
+		memset(&record, 0, sizeof(record));
+		AssignBytes(record, label);
+		statistic_records.push_back(record);
+	}
+	request.statistics = statistic_records.empty() ? nullptr : statistic_records.data();
+	request.statistic_count = statistic_records.size();
 }
 
 std::unique_ptr<BoundRequest> BoundRequest::Copy() const {
@@ -242,7 +262,7 @@ bool BoundRequest::Equals(const BoundRequest &other) const {
 	}
 	return source == other.source && catalog_url == other.catalog_url && snapshot_id == other.snapshot_id &&
 	       variable == other.variable && variables == other.variables && regions == other.regions &&
-	       points == other.points && statistic == other.statistic;
+	       points == other.points && statistic == other.statistic && statistics == other.statistics;
 }
 
 //===----------------------------------------------------------------------===//

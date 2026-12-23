@@ -119,6 +119,7 @@ struct Store {
     snap: (Vec<u8>, Vec<u64>),
     var: (Vec<u8>, Vec<u64>),
     units: (Vec<u8>, Vec<u64>),
+    stat: (Vec<u8>, Vec<u64>),
     entity_id: (Vec<u8>, Vec<u64>),
     init: Vec<i64>,
     req_lat: Vec<f64>,
@@ -155,12 +156,13 @@ fn columnar_batch(
 
     let mut var = (Vec::new(), Vec::new());
     let mut units = (Vec::new(), Vec::new());
+    let mut stat = (Vec::new(), Vec::new());
     let mut validity_units = Vec::new();
     let mut entity_id = (Vec::new(), Vec::new());
     let mut req_lat = Vec::new();
     let mut req_lon = Vec::new();
 
-    let mut columns = Vec::with_capacity(14 + result.variables.len());
+    let mut columns = Vec::with_capacity(15 + result.variables.len());
     columns.push(varchar_col(n, COLUMN_FLAG_CONSTANT, &repo, std::ptr::null()));
     columns.push(varchar_col(n, COLUMN_FLAG_CONSTANT, &snap, std::ptr::null()));
 
@@ -229,7 +231,21 @@ fn columnar_batch(
         non_null_varchar_column(&ids)
     };
     let push_var_cols = |columns: &mut Vec<Column>| {
+        static UNPROJECTED_VALUE: f32 = 0.0;
+        static UNPROJECTED_VALIDITY: u8 = 0;
         for v in 0..result.variables.len() {
+            if result.values[v].is_empty() {
+                // Unprojected variable: zero-copy CONSTANT NULL placeholder keeps
+                // batch.column_count and column indexes invariant for CopyBatchSegment.
+                columns.push(fixed_col(
+                    COLUMN_FLOAT,
+                    n,
+                    COLUMN_FLAG_CONSTANT,
+                    &UNPROJECTED_VALUE,
+                    &UNPROJECTED_VALIDITY,
+                ));
+                continue;
+            }
             // SAFETY: `start` is a multiple of 8 and `end <= result.row_count`.
             let val_ptr = unsafe { result.values[v].as_ptr().add(start) };
             let validity_ptr = unsafe { result.validities[v].as_ptr().add(byte_start) };
@@ -290,6 +306,11 @@ fn columnar_batch(
         }
     }
 
+    if let Some(label) = result.statistic.as_deref() {
+        stat = non_null_varchar_column(&[label]);
+        columns.push(varchar_col(n, COLUMN_FLAG_CONSTANT, &stat, std::ptr::null()));
+    }
+
     let column_count = columns.len() as u64;
     let store = Box::new(Store {
         result,
@@ -298,6 +319,7 @@ fn columnar_batch(
         snap,
         var,
         units,
+        stat,
         entity_id,
         init,
         req_lat,
@@ -345,10 +367,14 @@ impl ReadRequestSpec {
         &'a self,
         selection: &'a MultiSelection,
         statistic: Option<&'a str>,
+        statistics: &'a [String],
+        projected_var_mask: Option<u64>,
     ) -> MultiReadQuery<'a> {
         MultiReadQuery {
             variables: &self.variables,
             statistic,
+            statistics,
+            projected_var_mask,
             init_micros: self.init_us,
             min_lead_sec: self.min_sec,
             max_lead_sec: self.max_sec,
@@ -400,7 +426,7 @@ fn request_parts(
         VariableList::parse_wide(
             owned,
             output_kind_for(request.op),
-            request.statistic.is_some(),
+            request.statistic.is_some() || !request.statistics.is_empty(),
         )
         .map_err(|e| ScanError::new(e.ffi_code(), e.to_string()))?
         .into_strings()
@@ -667,17 +693,20 @@ pub(crate) fn start_read(
             None => repo_url,
         };
         let statistic = producer.request().statistic.as_deref();
+        let statistics = &producer.request().statistics;
+        let projected_var_mask = producer.request().projected_var_mask;
+        let stat_axis_hint = statistic.or_else(|| statistics.first().map(String::as_str));
         let repo = duckice_core::session::OpenRepository::open(&source, &spec.version, &execution)
             .await
             .map_err(|error| ScanError::new(error.code(), error.to_string()))?;
         let store = repo.store();
         let (selection, axes) = match selection {
             DecodedSelection::Regions(region) => {
-                let axes = MultiReader::read_axes(&store, statistic).await?;
+                let axes = MultiReader::read_axes(&store, stat_axis_hint).await?;
                 let selection = select_regions(
                     &axes,
                     region,
-                    statistic.is_some(),
+                    stat_axis_hint.is_some(),
                     &execution,
                     &runtime_execution,
                 )
@@ -689,7 +718,7 @@ pub(crate) fn start_read(
             DecodedSelection::Points { points, mode } => (MultiSelection::Points { points, mode }, None),
         };
         let reader = {
-            let query = spec.query(&selection, statistic);
+            let query = spec.query(&selection, statistic, statistics, projected_var_mask);
             match &axes {
                 Some(axes) => MultiReader::plan_with_axes_streaming(&repo, store, &query, axes).await?,
                 None => MultiReader::plan_streaming(&repo, store, &query).await?,
@@ -760,6 +789,7 @@ mod tests {
             entity_indices: vec![0; 10],
             values: vec![val_a, val_b],
             validities: vec![validity_a, validity_b],
+            statistic: None,
         });
         let single_result = Arc::new(ColumnarResult {
             repo_uri: "https://example.com/repo".into(),
@@ -781,6 +811,7 @@ mod tests {
             entity_indices: vec![0; 10],
             values: vec![vec![10.0; 10]],
             validities: vec![vec![0xFFu8; 2]],
+            statistic: None,
         });
         let single_base = [
             COLUMN_VARCHAR,

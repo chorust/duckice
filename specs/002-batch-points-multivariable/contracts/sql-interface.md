@@ -2,28 +2,50 @@
 
 [功能规格](../spec.md) · [计划](../plan.md) · [001 SQL 契约](../../001-read-icechunk/contracts/sql-interface.md)
 
-本契约在 `001` 基础上扩展 `read_icechunk` 与 `read_icechunk_regions`。既有四维查询沿用 `001` 的权限、时间区间与显式 `NULL` 禁止规则。目录解析沿用 [001 来源规则](../../001-read-icechunk/contracts/sql-interface.md)。当集合仅公布同一个已支持 WN3 仓库的两个地址且二者只相差末尾斜杠时，选择无尾斜杠的地址。
+本契约在 `001` 基础上扩展 `read_icechunk`、`read_icechunk_regions`，并新增表输入批量站点函数 `read_icechunk_points`。既有四维查询沿用 `001` 的权限、时间区间与显式 `NULL` 禁止规则。目录解析沿用 [001 来源规则](../../001-read-icechunk/contracts/sql-interface.md)。当集合仅公布同一个已支持 WN3 仓库的两个地址且二者只相差末尾斜杠时，选择无尾斜杠的地址。
 
 ## 1. 参数扩展
 
-### 变量选择（`read_icechunk` 与 `read_icechunk_regions` 共用）
+### 变量选择（`read_icechunk`、`read_icechunk_regions` 与 `read_icechunk_points` 共用）
 
 | 参数 | 类型 | 约束 |
 |---|---|---|
 | `variable` | `VARCHAR` | 001 单变量模式；与 `variables` 严格二选一 |
 | `variables` | `VARCHAR[]` | 多变量宽表模式；与 `variable` 严格二选一。长度 `1..=64`；每项非 NULL、非空、合法根组变量名（禁止 `/`、`\`、`..`、控制字符）；列表内按 ASCII 大小写不敏感必须唯一；不得与本次输出的元数据列名按 ASCII 大小写不敏感冲突 |
-| `statistic` | `VARCHAR` | 五维统计预报必填，四维预报省略。标签按快照的 `statistic` 坐标精确匹配，区分大小写，保留原字符串。显式 NULL 或空白标签报绑定错误 |
+| `statistic` | `VARCHAR` | 五维统计预报单统计量选择；与 `statistics` 严格二选一。标签按快照的 `statistic` 坐标精确匹配，区分大小写，保留原字符串。显式 NULL 或空白标签报绑定错误 |
+| `statistics` | `VARCHAR[]` | 五维统计预报多统计量批量选择；与 `statistic` 严格二选一。长度 `1..=64`；列表及元素非 NULL、非空白，按原字符串区分大小写唯一。五维预报省略二者时报布局错误，四维预报无需传入 |
 
-- 显式传 `variable := NULL` 或 `variables := NULL` 报绑定错误。
+- 显式传 `variable := NULL`、`variables := NULL`、`statistic := NULL` 或 `statistics := NULL` 报绑定错误。
 - 宽表模式下与元数据列名冲突的保留名集合（ASCII 大小写不敏感）：
   - `read_icechunk`（点或矩形）：`repo_uri`, `snapshot_id`, `init_time`, `lead_time_sec`, `valid_time`, `latitude`, `longitude`
-  - `read_icechunk`（`points`）：上述 7 列 + `point_id`, `requested_latitude`, `requested_longitude`
+  - `read_icechunk`（`points`）与 `read_icechunk_points`：上述 7 列 + `point_id`, `requested_latitude`, `requested_longitude`
   - `read_icechunk_regions`：上述 7 列 + `region_id`
-  - 传入 `statistic` 时，以上三种宽表均额外保留 `statistic`。
+  - 传入 `statistic` 或 `statistics` 时，以上三种宽表均额外保留 `statistic`。
+
+### 投影下推（L5a）
+
+`read_icechunk` 与 `read_icechunk_regions` 启用 `projection_pushdown = true`（`filter_pushdown` 仍为 `false`）：
+
+- 未被查询投影的 `<var_i>`（或单变量模式下的 `value`）**不**分配值/有效位缓冲、**不**解析统计层 manifest 引用、**不**发起变量数据块 GET 或解码。
+- `SELECT count(*)` 与仅投影元数据列（如 `valid_time`, `latitude`, `longitude`, `statistic`）发出 **0** 次变量块 GET，仍返回精确行数与元数据。
+- 预检契约不变：在发起任何变量块请求前，仍对 `variable`/`variables` 声明的**全部**变量执行 `open_data` 布局/存在性校验（如 `bad_5d`、`absent_var` 仍报布局错误且 0 变量 GET）。
+
+### 表输入批量站点（L5c：`read_icechunk_points`）
+
+由于 DuckDB v1.5.5 禁止在同一 `TableFunctionSet` 中混用 `function` 与 `in_out_function`，也禁止 `TABLE` 参数函数存在多个重载，表/子查询驱动的批量站点注册为独立的单重载函数：
+
+```sql
+read_icechunk_points(source VARCHAR, points_table TABLE, <共享参数>, match := 'nearest')
+```
+
+- `points_table` 须恰好含 3 列，按位置类型为 `(VARCHAR, DOUBLE, DOUBLE)`（对应 `id`, `latitude`, `longitude`，列名不限）。
+- 通过 `in_out_function` + `in_out_function_final` 流式收集输入行；即使用户子查询返回 0 行，终结阶段仍会执行并以绑定错误拒绝空站点表（0 次网络请求）。
+- 站点预算与验证与 `points` 参数完全一致（`1..=4096` 行、非 NULL、非空白、区分大小写唯一、单 ID `<= 1024 B`、总 ID `<= 4 MiB`、有限 `latitude in [-90, 90]`、有限 `longitude in [-180, 180)`）；绑定期、初始化与执行启动均执行外部访问权限检查，支持 `conn.interrupt()` 取消。
+- `read_icechunk_points` 固定 `projection_pushdown = false`。
 
 ### 执行超时
 
-`read_icechunk` 和 `read_icechunk_regions` 均接受可选的 `BIGINT` 命名参数 `execution_timeout_sec`，取值范围为 `1..=86400` 秒。省略时使用 300 秒。显式 `NULL` 和越界值在绑定时拒绝。超时覆盖本次读取执行，单次 HTTP 请求仍受独立的请求超时约束。执行超时按 `resource`（9）报告。
+`read_icechunk`、`read_icechunk_regions` 和 `read_icechunk_points` 均接受可选的 `BIGINT` 命名参数 `execution_timeout_sec`，取值范围为 `1..=86400` 秒。省略时使用 300 秒。显式 `NULL` 和越界值在绑定时拒绝。超时覆盖本次读取执行，单次 HTTP 请求仍受独立的请求超时约束。执行超时按 `resource`（9）报告。
 
 ### 空间选择与匹配（`read_icechunk` 专用）
 
@@ -75,7 +97,7 @@
 | `read_icechunk` + `points` + `variables` | `repo_uri VARCHAR, snapshot_id VARCHAR, init_time TIMESTAMPTZ, lead_time_sec BIGINT, valid_time TIMESTAMPTZ, latitude DOUBLE, longitude DOUBLE, point_id VARCHAR, requested_latitude DOUBLE, requested_longitude DOUBLE, <var_1> FLOAT, ..., <var_N> FLOAT` |
 | `read_icechunk_regions` + `regions` + `variables` | `repo_uri VARCHAR, snapshot_id VARCHAR, init_time TIMESTAMPTZ, lead_time_sec BIGINT, valid_time TIMESTAMPTZ, latitude DOUBLE, longitude DOUBLE, region_id VARCHAR, <var_1> FLOAT, ..., <var_N> FLOAT` |
 
-- 指定统计量时，以上各组合均在末尾追加非空 `statistic VARCHAR`。
+- 指定 `statistic` 或 `statistics` 时，以上各组合（以及 `read_icechunk_points`）均在末尾追加非空 `statistic VARCHAR`；`statistics` 按请求顺序依次流式输出各统计量（与对应单 `statistic` 查询的 `UNION ALL` 等价）。
 - `latitude` 与 `longitude` 为实际源格点坐标。五维布局的经度从 `[0, 360)` 归一化为 `[-180, 180)`，保留源索引和升序或降序轴上的破平规则。`requested_latitude` 与 `requested_longitude` 保留用户传入的站点坐标。
 - 宽表模式下每个 `<var_i>` 列均为可空 `FLOAT`，列名严格按 `variables` 中的原始字符串声明。单变量缺测仅置该列为 `NULL`，不丢弃行。
 

@@ -60,10 +60,10 @@ impl Drop for DecoderGuard {
 
 pub(super) fn reserve_layer_size_tables(
     remaining: u64,
-    lead_count: usize,
+    layer_count: usize,
     variable_count: usize,
 ) -> Result<u64, BlockError> {
-    let entries = lead_count
+    let entries = layer_count
         .checked_mul(variable_count)
         .ok_or(BlockError::Budget)?;
     remaining
@@ -72,6 +72,7 @@ pub(super) fn reserve_layer_size_tables(
 }
 
 struct DecodedLayer {
+    stat_pos: usize,
     var_idx: usize,
     lead_pos: usize,
     fetched_bytes: u64,
@@ -131,9 +132,15 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         Ok(())
     }
 
-    fn task_reserved_bytes(&self, var_idx: usize, lead_pos: usize, allow_split: bool) -> (bool, u64) {
+    fn task_reserved_bytes(
+        &self,
+        stat_pos: usize,
+        var_idx: usize,
+        lead_pos: usize,
+        allow_split: bool,
+    ) -> (bool, u64) {
         let var = &self.variables[var_idx];
-        let source = &var.layer_sources[lead_pos];
+        let source = &var.layer_sources[stat_pos][lead_pos];
         let use_split = match source {
             LayerSource::Virtual { range, .. } => {
                 let len = range.end - range.start;
@@ -164,6 +171,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
     fn spawn_layer_task(
         &self,
         tasks: &mut JoinSet<Result<DecodedLayer, ReaderError>>,
+        stat_pos: usize,
         var_idx: usize,
         lead_pos: usize,
         use_split: bool,
@@ -173,8 +181,8 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         cancel_token: &CancellationToken,
     ) {
         let var = &self.variables[var_idx];
-        let source = var.layer_sources[lead_pos].clone();
-        let (layer, _) = var.statistical_layer.expect("statistical layer");
+        let source = var.layer_sources[stat_pos][lead_pos].clone();
+        let layer = var.statistical_layer.expect("statistical layer");
         let name = var.data.name.clone();
         let shape = var.chunk_shape;
         let points = Arc::clone(&var.spatial_points);
@@ -229,6 +237,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                     ))))
                 })??;
                 Ok(DecodedLayer {
+                    stat_pos,
                     var_idx,
                     lead_pos,
                     fetched_bytes,
@@ -387,6 +396,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         decode_us =
                             decode_us.saturating_add(fin_started.elapsed().as_micros() as u64);
                         Ok(DecodedLayer {
+                            stat_pos,
                             var_idx,
                             lead_pos,
                             fetched_bytes,
@@ -489,13 +499,13 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         Fut: Future<Output = Result<(), E>>,
     {
         let rows_per_lead = self.spatial.latitude.len();
-        let variable_count = self.variables.len();
         let layout = ResultLayout {
             row_count: self.row_count,
             repo_uri: &self.repo_uri,
             snapshot_id: &self.snapshot_id,
             region_ids: &self.region_ids,
             points: &self.points,
+            projected_var_count: self.projected_var_count,
         };
         let overhead = layout.estimate_overhead(
             self.variables
@@ -504,7 +514,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             &self.spatial.entities,
         )?;
         let lead_result_bytes =
-            layout.estimate_per_lead(rows_per_lead, variable_count, &self.spatial.entities)?;
+            layout.estimate_per_lead(rows_per_lead, self.projected_var_count, &self.spatial.entities)?;
         let budget = BudgetTracker::new(MAX_DECODE_BUFFER_BYTES);
         let base_lease = budget.try_reserve(overhead).ok_or_else(|| {
             ReaderError::Budget("statistical stream overhead exceeds 128 MiB budget".into())
@@ -590,17 +600,96 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         ready_tx: tokio::sync::mpsc::UnboundedSender<(ColumnarResult, BudgetLease)>,
     ) -> Result<ReadStats, ReaderError> {
         let rows_per_lead = self.spatial.latitude.len();
-        let variable_count = self.variables.len();
-        let task_count = self.leads.len() * variable_count;
-        let mut next_task = 0usize;
-        let mut next_emit_lead = 0usize;
-        let decoder_pool = Arc::new(Mutex::new(Vec::<ReusableZstdDecoder>::new()));
-        let mut tasks: JoinSet<Result<DecodedLayer, ReaderError>> = JoinSet::new();
-        let mut pending: BTreeMap<usize, PendingLead> = BTreeMap::new();
+        let active_vars: Vec<usize> = self
+            .variables
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, v)| v.projected.then_some(idx))
+            .collect();
+        let active_var_count = active_vars.len();
+        let stat_count = self.statistic_labels.len().max(1);
+        let lead_count = self.leads.len();
         let mut stats = ReadStats {
             peak_buffer_bytes: self.projected_buffer_bytes,
             ..ReadStats::default()
         };
+
+        // Metadata-only projection or SELECT count(*): emit exact rows with
+        // zero variable chunk fetches and zero decode tasks.
+        if active_var_count == 0 {
+            for stat_pos in 0..stat_count {
+                let label = self.statistic_labels.get(stat_pos).map(String::as_str);
+                for lead_pos in 0..lead_count {
+                    if let Err(err) = execution.check_active() {
+                        return Err(err.into());
+                    }
+                    if stream_cancel.is_cancelled()
+                        || external_cancel.is_some_and(CancellationToken::is_cancelled)
+                        || ready_tx.is_closed()
+                    {
+                        return Err(ReaderError::Session(SessionError::Transport(
+                            "HTTPS request cancelled".into(),
+                        )));
+                    }
+                    let lease = loop {
+                        if let Some(lease) = budget.try_reserve(lead_result_bytes) {
+                            break lease;
+                        }
+                        if overhead.saturating_add(lead_result_bytes) > MAX_DECODE_BUFFER_BYTES {
+                            return Err(ReaderError::Budget(
+                                "statistical layer exceeds 128 MiB decode buffer budget".into(),
+                            ));
+                        }
+                        let notified = budget.notified();
+                        tokio::pin!(notified);
+                        if let Some(lease) = budget.try_reserve(lead_result_bytes) {
+                            break lease;
+                        }
+                        let deadline = tokio::time::Instant::from_std(execution.deadline());
+                        tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep_until(deadline) => {
+                                return Err(crate::runtime::RuntimeError::DeadlineExceeded.into());
+                            }
+                            _ = stream_cancel.cancelled() => {
+                                return Err(ReaderError::Session(SessionError::Transport(
+                                    "HTTPS request cancelled".into(),
+                                )));
+                            }
+                            _ = async {
+                                if let Some(tok) = external_cancel {
+                                    tok.cancelled().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {
+                                return Err(ReaderError::Session(SessionError::Transport(
+                                    "HTTPS request cancelled".into(),
+                                )));
+                            }
+                            _ = &mut notified => {}
+                        }
+                    };
+                    let result = self.build_window(&self.leads[lead_pos..lead_pos + 1], label)?;
+                    if ready_tx.send((result, lease)).is_err() {
+                        return Err(ReaderError::Session(SessionError::Transport(
+                            "HTTPS request cancelled".into(),
+                        )));
+                    }
+                }
+            }
+            stats.peak_buffer_bytes = stats.peak_buffer_bytes.max(budget.peak());
+            drop(ready_tx);
+            return Ok(stats);
+        }
+
+        let per_stat_tasks = lead_count * active_var_count;
+        let task_count = stat_count * per_stat_tasks;
+        let mut next_task = 0usize;
+        let mut next_emit = (0usize, 0usize);
+        let decoder_pool = Arc::new(Mutex::new(Vec::<ReusableZstdDecoder>::new()));
+        let mut tasks: JoinSet<Result<DecodedLayer, ReaderError>> = JoinSet::new();
+        let mut pending: BTreeMap<(usize, usize), PendingLead> = BTreeMap::new();
         let task_cancel = CancellationToken::new();
 
         let is_cancelled = || {
@@ -609,8 +698,8 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                 || ready_tx.is_closed()
         };
 
-        let flush_ready = |pending: &mut BTreeMap<usize, PendingLead>,
-                           next_emit: &mut usize,
+        let flush_ready = |pending: &mut BTreeMap<(usize, usize), PendingLead>,
+                           next_emit: &mut (usize, usize),
                            tx: &tokio::sync::mpsc::UnboundedSender<(
             ColumnarResult,
             BudgetLease,
@@ -620,7 +709,11 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                 .is_some_and(|lead| lead.remaining_vars == 0)
             {
                 let lead = pending.remove(next_emit).unwrap();
-                *next_emit += 1;
+                next_emit.1 += 1;
+                if next_emit.1 == lead_count {
+                    next_emit.0 += 1;
+                    next_emit.1 = 0;
+                }
                 if tx.send((lead.result, lead.lease)).is_err() {
                     return false;
                 }
@@ -644,16 +737,19 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
 
             let mut wait_bytes = 0u64;
             while next_task < task_count && tasks.len() < MAX_STAT_FETCH_CONCURRENCY {
-                let lead_pos = next_task / variable_count;
-                let var_idx = next_task % variable_count;
+                let stat_pos = next_task / per_stat_tasks;
+                let rem = next_task % per_stat_tasks;
+                let lead_pos = rem / active_var_count;
+                let var_idx = active_vars[rem % active_var_count];
+                let key = (stat_pos, lead_pos);
                 let is_missing = matches!(
-                    self.variables[var_idx].layer_sources[lead_pos],
+                    self.variables[var_idx].layer_sources[stat_pos][lead_pos],
                     LayerSource::Missing
                 );
                 let (use_split, task_bytes) = if is_missing {
                     (false, 0)
                 } else {
-                    self.task_reserved_bytes(var_idx, lead_pos, task_count == 1)
+                    self.task_reserved_bytes(stat_pos, var_idx, lead_pos, task_count == 1)
                 };
                 if overhead
                     .saturating_add(lead_result_bytes)
@@ -668,13 +764,14 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                 }
 
                 // Ensure PendingLead + BudgetLease exist before spawning any variable
-                // for `lead_pos` so the head lead can never starve behind later leads.
-                if !pending.contains_key(&lead_pos) {
+                // for `(stat_pos, lead_pos)` so the head lead can never starve behind later leads.
+                if !pending.contains_key(&key) {
                     let Some(lead_lease) = budget.try_reserve(lead_result_bytes) else {
                         wait_bytes = lead_result_bytes;
                         break;
                     };
-                    let result = match self.build_window(&self.leads[lead_pos..lead_pos + 1]) {
+                    let label = self.statistic_labels.get(stat_pos).map(String::as_str);
+                    let result = match self.build_window(&self.leads[lead_pos..lead_pos + 1], label) {
                         Ok(r) => r,
                         Err(err) => {
                             task_cancel.cancel();
@@ -683,10 +780,10 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         }
                     };
                     pending.insert(
-                        lead_pos,
+                        key,
                         PendingLead {
                             result,
-                            remaining_vars: variable_count,
+                            remaining_vars: active_var_count,
                             lease: lead_lease,
                         },
                     );
@@ -694,7 +791,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
 
                 if is_missing {
                     next_task += 1;
-                    let lead = pending.get_mut(&lead_pos).expect("pending lead exists");
+                    let lead = pending.get_mut(&key).expect("pending lead exists");
                     if let Err(err) =
                         self.fill_missing_layer(var_idx, 0, &mut lead.result, &mut stats)
                     {
@@ -703,7 +800,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                         return Err(err);
                     }
                     lead.remaining_vars -= 1;
-                    if !flush_ready(&mut pending, &mut next_emit_lead, &ready_tx) {
+                    if !flush_ready(&mut pending, &mut next_emit, &ready_tx) {
                         task_cancel.cancel();
                         tasks.shutdown().await;
                         return Err(ReaderError::Session(SessionError::Transport(
@@ -720,6 +817,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                 next_task += 1;
                 self.spawn_layer_task(
                     &mut tasks,
+                    stat_pos,
                     var_idx,
                     lead_pos,
                     use_split,
@@ -830,7 +928,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             stats.fetched_bytes = stats.fetched_bytes.saturating_add(decoded.fetched_bytes);
             let var = &self.variables[decoded.var_idx];
             let lead = pending
-                .get_mut(&decoded.lead_pos)
+                .get_mut(&(decoded.stat_pos, decoded.lead_pos))
                 .expect("pending lead exists");
             Self::scatter_points(
                 var,
@@ -843,7 +941,7 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             lead.remaining_vars -= 1;
             stats.decoded_chunks += 1;
             stats.decoded_elements += decoded.samples.len();
-            if !flush_ready(&mut pending, &mut next_emit_lead, &ready_tx) {
+            if !flush_ready(&mut pending, &mut next_emit, &ready_tx) {
                 task_cancel.cancel();
                 tasks.shutdown().await;
                 return Err(ReaderError::Session(SessionError::Transport(
@@ -868,8 +966,15 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
         stats: &mut ReadStats,
     ) -> Result<ColumnarResult, ReaderError> {
         let rows_per_lead = self.spatial.latitude.len();
-        let mut result = self.build_window(&self.leads[lead_range.clone()])?;
-        let variable_count = self.variables.len();
+        let label = self.statistic_labels.first().map(String::as_str);
+        let mut result = self.build_window(&self.leads[lead_range.clone()], label)?;
+        let active_vars: Vec<usize> = self
+            .variables
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, v)| v.projected.then_some(idx))
+            .collect();
+        let variable_count = active_vars.len();
         let task_count = lead_range.len() * variable_count;
         let mut next_task = 0;
         let decoder_pool = Arc::new(Mutex::new(Vec::<ReusableZstdDecoder>::new()));
@@ -892,11 +997,11 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
             }
 
             while next_task < task_count && tasks.len() < MAX_STAT_FETCH_CONCURRENCY {
-                let var_idx = next_task % variable_count;
+                let var_idx = active_vars[next_task % variable_count];
                 let local_lead_pos = next_task / variable_count;
                 let lead_pos = lead_range.start + local_lead_pos;
                 if matches!(
-                    self.variables[var_idx].layer_sources[lead_pos],
+                    self.variables[var_idx].layer_sources[0][lead_pos],
                     LayerSource::Missing
                 ) {
                     next_task += 1;
@@ -909,13 +1014,14 @@ impl<S: AsyncReadableStorageTraits + 'static> MultiReader<S> {
                     continue;
                 }
                 let (use_split, task_bytes) =
-                    self.task_reserved_bytes(var_idx, lead_pos, task_count == 1);
+                    self.task_reserved_bytes(0, var_idx, lead_pos, task_count == 1);
                 let Some(reservation) = budget.try_reserve(task_bytes) else {
                     break;
                 };
                 next_task += 1;
                 self.spawn_layer_task(
                     &mut tasks,
+                    0,
                     var_idx,
                     lead_pos,
                     use_split,
@@ -1069,8 +1175,9 @@ mod tests {
                 data: Arc::new(data),
                 shape: crate::blocks::GridShape::new(1, 48, 1, 2),
                 chunk_shape: outer,
-                statistical_layer: Some((crate::statistic::Layer::default(), 0)),
-                layer_sources: sources,
+                projected: true,
+                statistical_layer: Some(crate::statistic::Layer::default()),
+                layer_sources: vec![sources],
                 decode_scratch_bytes: scratch,
                 spatial_points: Arc::from([
                     StatisticalPoint {
@@ -1112,6 +1219,9 @@ mod tests {
             row_count: 96,
             region_ids: Vec::new(),
             points: Vec::new(),
+            statistic_labels: vec!["mean".into()],
+            emit_statistic_in_batch: false,
+            projected_var_count: 1,
             max_decode_work_bytes: scratch,
             projected_buffer_bytes: scratch,
             session: None,
@@ -1294,7 +1404,7 @@ mod tests {
         let memory = Arc::new(AsyncMemoryStore::new());
         let mut reader = build_48_lead_reader(Arc::clone(&memory), &memory).await;
         // Case A: task_bytes > MAX_DECODE_BUFFER_BYTES fails immediately with Budget.
-        reader.variables[0].layer_sources[0] = LayerSource::StoreFallback {
+        reader.variables[0].layer_sources[0][0] = LayerSource::StoreFallback {
             key: StoreKey::new("wind/c/0/0/0/0/0").unwrap(),
             length: MAX_DECODE_BUFFER_BYTES,
         };

@@ -286,9 +286,6 @@ impl Request {
         if self.statistic_count > 0 && self.statistic.len != 0 {
             return Err(AbiError::InvalidStatistic);
         }
-        if self.statistic_count > 0 {
-            return Err(AbiError::InvalidStatistic);
-        }
         if self.meta_cache_bytes > MAX_META_CACHE_BYTES {
             return Err(AbiError::InputLimit(
                 "meta_cache_bytes exceeds the maximum of 256 MiB",
@@ -331,6 +328,18 @@ impl Request {
         } else {
             Some(unsafe { parse_statistic(&self.statistic)? }.to_owned())
         };
+        let stat_count = self.statistic_count as usize;
+        let mut statistics = Vec::with_capacity(stat_count);
+        if stat_count > 0 {
+            let mut seen = std::collections::HashSet::with_capacity(stat_count);
+            for item in unsafe { slice::from_raw_parts(self.statistics, stat_count) } {
+                let label = unsafe { parse_statistic(item)? };
+                if !seen.insert(label) {
+                    return Err(AbiError::InvalidStatistic);
+                }
+                statistics.push(label.to_owned());
+            }
+        }
         let source = unsafe { self.source.copy_to_vec()? };
         let catalog_url = unsafe { self.catalog_url.copy_to_vec()? };
         let snapshot_id = unsafe { self.snapshot_id.copy_to_vec()? };
@@ -378,6 +387,7 @@ impl Request {
             regions,
             points: copied_points,
             statistic,
+            statistics,
             execution_timeout_sec: self.execution_timeout_sec,
             projected_var_mask: (self.flags & FLAG_PROJECTED_VARS != 0)
                 .then_some(self.projected_var_mask),
@@ -417,6 +427,7 @@ pub(crate) struct CopiedRequest {
     pub(crate) regions: Vec<CopiedRegion>,
     pub(crate) points: Vec<CopiedPoint>,
     pub(crate) statistic: Option<String>,
+    pub(crate) statistics: Vec<String>,
     pub(crate) execution_timeout_sec: u64,
     pub(crate) projected_var_mask: Option<u64>,
     pub(crate) meta_cache_bytes: u64,
@@ -968,7 +979,20 @@ mod tests {
         assert_eq!(req.validate_header(), Err(AbiError::NullPointer("statistics")));
         let s = [Bytes { ptr: b"mean".as_ptr(), len: 4 }];
         req.statistics = s.as_ptr();
+        req.validate_header().unwrap();
+        req.statistic = Bytes { ptr: b"p10".as_ptr(), len: 3 };
         assert_eq!(req.validate_header(), Err(AbiError::InvalidStatistic));
+        req.statistic = empty_bytes();
+        let dup = [s[0], s[0]];
+        req.statistics = dup.as_ptr();
+        req.statistic_count = 2;
+        assert_eq!(unsafe { req.copy_inputs() }, Err(AbiError::InvalidStatistic));
+        let ok = [s[0], Bytes { ptr: b"p90".as_ptr(), len: 3 }];
+        req.statistics = ok.as_ptr();
+        assert_eq!(
+            unsafe { req.copy_inputs() }.unwrap().statistics,
+            vec!["mean".to_owned(), "p90".to_owned()]
+        );
         req.statistics = ptr::null();
         req.statistic_count = 0;
         req.meta_cache_bytes = MAX_META_CACHE_BYTES + 1;

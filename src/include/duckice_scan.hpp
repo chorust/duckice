@@ -113,19 +113,25 @@ public:
 	std::vector<std::pair<std::string, std::string>> regions; // id, wkb
 	std::vector<PointEntry> points;
 	std::string statistic;
+	std::vector<std::string> statistics;
 
 private:
 	DuckIceRequest request;
 	std::vector<DuckIceBytes> variable_records;
 	std::vector<DuckIceRegion> region_records;
 	std::vector<DuckIcePoint> point_records;
+	std::vector<DuckIceBytes> statistic_records;
 };
 
 struct ScanBindData : public duckdb::TableFunctionData {
 	std::unique_ptr<BoundRequest> request;
 	std::string description;
+	bool projection_pushdown = false;
+	uint64_t var_col_start = 0;
+	uint64_t var_col_count = 0;
 
-	ScanBindData(std::unique_ptr<BoundRequest> request_p, const std::string &description_p);
+	ScanBindData(std::unique_ptr<BoundRequest> request_p, const std::string &description_p,
+	             bool projection_pushdown_p = false, uint64_t var_col_start_p = 0, uint64_t var_col_count_p = 0);
 	duckdb::unique_ptr<duckdb::FunctionData> Copy() const override;
 	bool Equals(const duckdb::FunctionData &other) const override;
 	bool SupportStatementCache() const override;
@@ -136,11 +142,16 @@ struct ScanGlobalState : public duckdb::GlobalTableFunctionState {
 	const DuckIceBatch *batch = nullptr;
 	idx_t cursor = 0;
 	bool finished = false;
+	duckdb::vector<duckdb::column_t> projected_column_ids;
 
-	ScanGlobalState(duckdb::ClientContext &context, const ScanBindData &bind);
+	ScanGlobalState(duckdb::ClientContext &context, const ScanBindData &bind,
+	                const duckdb::vector<duckdb::column_t> &column_ids);
 	~ScanGlobalState() override;
 	void ReleaseBatch();
 	void Fail(uint32_t status, DuckIceError *error);
+	duckdb::idx_t MaxThreads() const override {
+		return 1;
+	}
 };
 
 struct ScanLocalState : public duckdb::LocalTableFunctionState {
@@ -150,14 +161,17 @@ void RequireExternalAccess(duckdb::ClientContext &context);
 bool IsInterrupted(duckdb::ClientContext &context);
 
 // Copies rows [start, start + count) of `batch` into `output` (DuckDB-owned
-// memory). Throws InternalException on malformed batch structures.
+// memory). When `column_ids` is non-null and non-empty, projects those column
+// indices into `output` (skipping virtual columns such as COLUMN_IDENTIFIER_EMPTY).
+// Throws InternalException on malformed batch structures.
 void CopyBatchSegment(const DuckIceBatch &batch, duckdb::DataChunk &output, duckdb::idx_t start,
-                      duckdb::idx_t count, const std::string &statistic);
+                      duckdb::idx_t count, const std::string &statistic,
+                      const duckdb::vector<duckdb::column_t> *column_ids = nullptr);
 
 // `bind` fills return_types/names and returns a ScanBindData. The shared shell
 // supplies init_global/init_local/scan and the per-execution permission check.
 duckdb::TableFunction MakeScanFunction(const char *name, const duckdb::vector<duckdb::LogicalType> &arguments,
-                                       duckdb::table_function_bind_t bind);
+                                       duckdb::table_function_bind_t bind, bool projection_pushdown = false);
 
 } // namespace duckice
 

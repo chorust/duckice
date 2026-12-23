@@ -15,6 +15,7 @@
 
 #include "duckice_scan.hpp"
 
+#include "duckdb/common/constants.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -48,17 +49,21 @@ bool IsInterrupted(ClientContext &context) {
 // Bind data
 //===----------------------------------------------------------------------===//
 
-ScanBindData::ScanBindData(std::unique_ptr<BoundRequest> request_p, const string &description_p)
-    : request(std::move(request_p)), description(description_p) {
+ScanBindData::ScanBindData(std::unique_ptr<BoundRequest> request_p, const string &description_p,
+                           bool projection_pushdown_p, uint64_t var_col_start_p, uint64_t var_col_count_p)
+    : request(std::move(request_p)), description(description_p), projection_pushdown(projection_pushdown_p),
+      var_col_start(var_col_start_p), var_col_count(var_col_count_p) {
 }
 
 unique_ptr<FunctionData> ScanBindData::Copy() const {
-	return make_uniq<ScanBindData>(request->Copy(), description);
+	return make_uniq<ScanBindData>(request->Copy(), description, projection_pushdown, var_col_start, var_col_count);
 }
 
 bool ScanBindData::Equals(const FunctionData &other) const {
 	auto &rhs = other.Cast<ScanBindData>();
-	return request->Equals(*rhs.request) && description == rhs.description;
+	return request->Equals(*rhs.request) && description == rhs.description &&
+	       projection_pushdown == rhs.projection_pushdown && var_col_start == rhs.var_col_start &&
+	       var_col_count == rhs.var_col_count;
 }
 
 bool ScanBindData::SupportStatementCache() const {
@@ -71,15 +76,32 @@ bool ScanBindData::SupportStatementCache() const {
 // Global state: owns the Rust runtime reference, scan handle and borrowed batch
 //===----------------------------------------------------------------------===//
 
-ScanGlobalState::ScanGlobalState(ClientContext &context, const ScanBindData &bind)
+ScanGlobalState::ScanGlobalState(ClientContext &context, const ScanBindData &bind,
+                                 const vector<column_t> &column_ids)
     : GlobalTableFunctionState() {
 	// Permission is re-checked here, not trusted from bind time: the same
 	// prepared statement may be executed after `enable_external_access` was
 	// turned off.
 	RequireExternalAccess(context);
 
+	DuckIceRequest req = bind.request->Abi();
+	if (bind.projection_pushdown && !column_ids.empty()) {
+		uint64_t mask = 0;
+		for (auto col_id : column_ids) {
+			if (IsVirtualColumn(col_id)) {
+				continue;
+			}
+			if (col_id >= bind.var_col_start && col_id < bind.var_col_start + bind.var_col_count) {
+				mask |= (uint64_t(1) << (col_id - bind.var_col_start));
+			}
+		}
+		req.flags |= DUCKICE_FLAG_PROJECTED_VARS;
+		req.projected_var_mask = mask;
+		projected_column_ids = column_ids;
+	}
+
 	auto &runtime = RuntimeHandle::Get(context);
-	scan = runtime.Start(bind.request->Abi());
+	scan = runtime.Start(req);
 	batch = nullptr;
 	finished = false;
 	// If the scan is already terminal when we first poll, we still need the
@@ -345,9 +367,36 @@ void CopyColumn(const ColumnView &view, Vector &target, idx_t start, idx_t count
 } // namespace
 
 void CopyBatchSegment(const DuckIceBatch &batch, DataChunk &output, idx_t start, idx_t count,
-                      const std::string &statistic) {
-	const auto columns = batch.column_count + (statistic.empty() ? 0 : 1);
-	if (count == 0 || start + count > batch.rows || columns != output.ColumnCount()) {
+                      const std::string &statistic, const vector<column_t> *column_ids) {
+	const auto total_cols = batch.column_count + (statistic.empty() ? 0 : 1);
+	if (count == 0 || start + count > batch.rows) {
+		throw InternalException("DuckIce: batch segment out of range");
+	}
+	if (column_ids && !column_ids->empty()) {
+		if (column_ids->size() != output.ColumnCount()) {
+			throw InternalException("DuckIce: projected column count mismatch");
+		}
+		SetOutputCardinality(output, count);
+		for (idx_t out_idx = 0; out_idx < column_ids->size(); out_idx++) {
+			const column_t col_id = (*column_ids)[out_idx];
+			if (IsVirtualColumn(col_id)) {
+				continue;
+			}
+			if (col_id == batch.column_count && !statistic.empty()) {
+				ReferenceConstantValue(output.data[out_idx], Value(statistic), count);
+				continue;
+			}
+			if (col_id >= batch.column_count) {
+				throw InternalException("DuckIce: projected column index out of range");
+			}
+			vector<ColumnView> storage;
+			MaterialiseViews(batch.columns[col_id], storage);
+			CopyColumn(storage[0], output.data[out_idx], start, count);
+		}
+		output.Verify();
+		return;
+	}
+	if (total_cols != output.ColumnCount()) {
 		throw InternalException("DuckIce: batch segment out of range");
 	}
 	// Each column's views live in its own stable allocation for the copy.
@@ -366,11 +415,7 @@ void CopyBatchSegment(const DuckIceBatch &batch, DataChunk &output, idx_t start,
 	// is constant across all rows, so it never needs a Rust batch buffer.
 	if (!statistic.empty()) {
 		auto &column = output.data[batch.column_count];
-#ifdef DUCKICE_DUCKDB_V2
-		column.Reference(Value(statistic), count_t(count));
-#else
-		column.Reference(Value(statistic));
-#endif
+		ReferenceConstantValue(column, Value(statistic), count);
 	}
 	output.Verify();
 }
@@ -381,7 +426,7 @@ void CopyBatchSegment(const DuckIceBatch &batch, DataChunk &output, idx_t start,
 
 unique_ptr<GlobalTableFunctionState> ScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<ScanBindData>();
-	return make_uniq<ScanGlobalState>(context, bind);
+	return make_uniq<ScanGlobalState>(context, bind, input.column_ids);
 }
 
 unique_ptr<LocalTableFunctionState> ScanInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
@@ -411,7 +456,9 @@ void ScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &
 			const auto count = MinValue<idx_t>(rows - state.cursor, STANDARD_VECTOR_SIZE);
 			if (count != 0) {
 				const auto &bind = input.bind_data->Cast<ScanBindData>();
-				CopyBatchSegment(*state.batch, output, state.cursor, count, bind.request->statistic);
+				const vector<column_t> *proj =
+				    state.projected_column_ids.empty() ? nullptr : &state.projected_column_ids;
+				CopyBatchSegment(*state.batch, output, state.cursor, count, bind.request->statistic, proj);
 				state.cursor += count;
 			}
 			if (state.cursor == rows) {
@@ -446,11 +493,11 @@ void ScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &
 }
 
 TableFunction MakeScanFunction(const char *name, const vector<LogicalType> &arguments,
-                              table_function_bind_t bind) {
+                              table_function_bind_t bind, bool projection_pushdown) {
 	TableFunction function(name, arguments, ScanFunction, bind, ScanInitGlobal, ScanInitLocal);
 	// The bind callback declares the named parameters it accepts; the scan is a
 	// single producer per execution (GlobalTableFunctionState::MaxThreads == 1).
-	function.projection_pushdown = false;
+	function.projection_pushdown = projection_pushdown;
 	function.filter_pushdown = false;
 	return function;
 }

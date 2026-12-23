@@ -144,6 +144,8 @@ pub enum MultiSelection {
 pub struct MultiReadQuery<'a> {
     pub variables: &'a [String],
     pub statistic: Option<&'a str>,
+    pub statistics: &'a [String],
+    pub projected_var_mask: Option<u64>,
     pub init_micros: i64,
     pub min_lead_sec: i64,
     pub max_lead_sec: i64,
@@ -175,6 +177,8 @@ pub struct ColumnarResult {
     pub values: Vec<Vec<f32>>,
     /// Per-variable validity bitmaps (1 = valid), each `row_count.div_ceil(8)` bytes.
     pub validities: Vec<Vec<u8>>,
+    /// Per-batch statistic label when `statistics := [...]` is active (emitted as CONSTANT column).
+    pub statistic: Option<String>,
 }
 
 /// Precomputed chunk byte offset and output row range for O(1) scatter
@@ -294,8 +298,10 @@ where
     data: Arc<DataArray<S>>,
     shape: GridShape,
     chunk_shape: GridShape,
-    statistical_layer: Option<(crate::statistic::Layer, u64)>,
-    layer_sources: Vec<crate::statistic::LayerSource>,
+    projected: bool,
+    statistical_layer: Option<crate::statistic::Layer>,
+    /// Indexed by `[stat_pos][lead_pos]` for statistical layers; empty if unprojected or native.
+    layer_sources: Vec<Vec<crate::statistic::LayerSource>>,
     decode_scratch_bytes: u64,
     spatial_points: Arc<[StatisticalPoint]>,
     blocks: BlockPlan,
@@ -512,6 +518,9 @@ where
     row_count: usize,
     region_ids: Vec<String>,
     points: Vec<PointMeta>,
+    statistic_labels: Vec<String>,
+    emit_statistic_in_batch: bool,
+    projected_var_count: usize,
     max_decode_work_bytes: u64,
     projected_buffer_bytes: u64,
     session: Option<Arc<icechunk::session::Session>>,
@@ -566,7 +575,20 @@ where
         if query.variables.is_empty() {
             return Err(LayoutError::new("", "at least one variable is required").into());
         }
-        let (lat_name, lon_name) = spatial_names(query.statistic);
+        if query.statistic.is_some() && !query.statistics.is_empty() {
+            return Err(LayoutError::new("", "statistic and statistics are mutually exclusive").into());
+        }
+        let requested_stats: Vec<String> = if !query.statistics.is_empty() {
+            query.statistics.to_vec()
+        } else if let Some(s) = query.statistic {
+            vec![s.to_owned()]
+        } else {
+            Vec::new()
+        };
+        let has_statistic = !requested_stats.is_empty();
+        let emit_statistic_in_batch = !query.statistics.is_empty();
+        let stat_selector = has_statistic.then_some("statistic");
+        let (lat_name, lon_name) = spatial_names(stat_selector);
         let init_fut = async {
             crate::array::open_coordinate(Arc::clone(&store), "init_time")
                 .await
@@ -578,13 +600,12 @@ where
                 .map_err(ReaderError::from)
         };
         let stat_fut = async {
-            match query.statistic {
-                Some(requested) => {
-                    crate::statistic::select(Arc::clone(&store), requested)
-                        .await
-                        .map(Some)
-                }
-                None => Ok(None),
+            if has_statistic {
+                crate::statistic::select_many(Arc::clone(&store), &requested_stats)
+                    .await
+                    .map(Some)
+            } else {
+                Ok(None)
             }
         };
         let spatial_fut = async {
@@ -603,7 +624,7 @@ where
                 )),
                 None => {
                     let [(lat_shape, lat_values), (lon_shape, lon_values)] =
-                        read_spatial_axes(&store, query.statistic).await?;
+                        read_spatial_axes(&store, stat_selector).await?;
                     Ok((lat_shape, lon_shape, lat_values, lon_values))
                 }
             }
@@ -612,12 +633,16 @@ where
             tokio::try_join!(init_fut, lead_fut, stat_fut, spatial_fut)?;
         let mut coordinates = Vec::with_capacity(5);
         coordinates.push(init.shape);
-        let statistic_index = statistic_sel.map(|(shape, index)| {
-            coordinates.push(shape);
-            index
-        });
+        let statistic_indices: Vec<u64> = match statistic_sel {
+            Some((shape, indices)) => {
+                coordinates.push(shape);
+                indices
+            }
+            None => Vec::new(),
+        };
+        let is_statistical = !statistic_indices.is_empty();
         let latitude = ValidatedAxis::new(&lat_values, Axis::Latitude)?;
-        let longitude = if statistic_index.is_some() {
+        let longitude = if is_statistical {
             ValidatedAxis::from_x(&lon_values)?
         } else {
             ValidatedAxis::new(&lon_values, Axis::Longitude)?
@@ -625,6 +650,14 @@ where
         coordinates.extend([lead.shape, lat_shape, lon_shape]);
 
         let variable_count = query.variables.len();
+        let var_projected: Vec<bool> = (0..variable_count)
+            .map(|i| {
+                query
+                    .projected_var_mask
+                    .is_none_or(|mask| i < 64 && (mask >> i) & 1 != 0)
+            })
+            .collect();
+        let projected_var_count = var_projected.iter().filter(|&&p| p).count();
         let data_array_bytes = table_bytes::<DataArray<S>>(variable_count)?;
         let variable_plan_bytes = table_bytes::<PlannedVariable<S>>(variable_count)?;
         let mut remaining_task_budget = MAX_MEMBERSHIP_BYTES
@@ -633,7 +666,7 @@ where
             .ok_or(BlockError::Budget)?;
         // Validate every variable against the shared coordinates concurrently
         // with reading init_time and lead_time chunks (no variable chunk reads
-        // occur until all metadata checks pass).
+        // occur until all metadata checks pass — even for unprojected variables).
         let open_vars_fut = async {
             let mut set = tokio::task::JoinSet::new();
             for (idx, var_name) in query.variables.iter().enumerate() {
@@ -704,11 +737,14 @@ where
             .checked_mul(spatial.latitude.len())
             .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?;
         let active_leads = if row_count == 0 { 0 } else { lead_count };
-        if statistic_index.is_some() {
+        if is_statistical {
+            let total_layers = active_leads
+                .checked_mul(statistic_indices.len())
+                .ok_or(BlockError::Budget)?;
             remaining_task_budget = statistical::reserve_layer_size_tables(
                 remaining_task_budget,
-                active_leads,
-                variable_count,
+                total_layers,
+                projected_var_count,
             )?;
         }
         let mut leads = Vec::with_capacity(active_leads);
@@ -739,6 +775,7 @@ where
                 snapshot_id: &snapshot_id,
                 region_ids,
                 points,
+                projected_var_count,
             }
             .estimate(
                 var_meta
@@ -747,7 +784,6 @@ where
                 &spatial.entities,
             )
         };
-        let is_statistical = statistic_index.is_some();
         let stream_statistical = streaming && is_statistical && row_count > 0;
         let full_result_bytes = if stream_statistical {
             0
@@ -765,56 +801,80 @@ where
         let mut var_shapes = Vec::with_capacity(variable_count);
         let mut resolve_set = tokio::task::JoinSet::new();
         for (idx, data) in data_arrays.into_iter().enumerate() {
-            // A selected statistic is constant throughout a scan. The planner only
-            // needs the other four axes, with physical indices kept unchanged.
+            let projected = var_projected[idx];
+            // A selected statistic is constant within each emitted batch. The
+            // planner only needs the other four axes, with physical indices kept unchanged.
             let shape = match data.array.shape() {
                 &[init, _, lead, y, x] => GridShape::new(init, lead, y, x),
                 lengths => GridShape::from_slice(lengths)
                     .ok_or_else(|| LayoutError::new(&data.name, "invalid forecast shape"))?,
             };
             let outer = chunk_shape_of(&data)?;
-            let statistical_layer = data.layer.zip(statistic_index);
-            if let Some((_, index)) = statistical_layer {
-                let session = repo.session();
-                let is_wn3 = repo.is_wn3();
-                let name = data.name.clone();
-                let init_index = init_match.index as u64;
-                let leads = lead_indices.clone();
-                resolve_set.spawn(async move {
-                    let sources = crate::statistic::resolve_layers(
-                        session.as_ref(),
-                        is_wn3,
-                        &name,
-                        outer,
-                        init_index,
-                        index,
-                        &leads,
-                    )
-                    .await?;
-                    Ok::<_, ReaderError>((idx, sources))
-                });
+            let statistical_layer = is_statistical.then_some(data.layer).flatten();
+            if statistical_layer.is_some() && projected && active_leads > 0 {
+                for (stat_pos, &stat_index) in statistic_indices.iter().enumerate() {
+                    let session = repo.session();
+                    let is_wn3 = repo.is_wn3();
+                    let name = data.name.clone();
+                    let init_index = init_match.index as u64;
+                    let leads = lead_indices.clone();
+                    resolve_set.spawn(async move {
+                        let sources = crate::statistic::resolve_layers(
+                            session.as_ref(),
+                            is_wn3,
+                            &name,
+                            outer,
+                            init_index,
+                            stat_index,
+                            &leads,
+                        )
+                        .await?;
+                        Ok::<_, ReaderError>((idx, stat_pos, sources))
+                    });
+                }
             }
-            var_shapes.push((data, shape, outer, statistical_layer));
+            var_shapes.push((data, shape, outer, statistical_layer, projected));
         }
-        let mut resolved_sources: Vec<Option<Vec<crate::statistic::LayerSource>>> =
-            (0..variable_count).map(|_| None).collect();
+        let mut resolved_sources: Vec<Vec<Vec<crate::statistic::LayerSource>>> = (0..variable_count)
+            .map(|idx| {
+                if is_statistical && var_projected[idx] && active_leads > 0 {
+                    vec![Vec::new(); statistic_indices.len()]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
         while let Some(joined) = resolve_set.join_next().await {
-            let (idx, sources) = joined.map_err(|e| {
+            let (idx, stat_pos, sources) = joined.map_err(|e| {
                 ReaderError::Session(SessionError::Transport(redact(&format!(
                     "resolving statistical layer manifest failed: {e}"
                 ))))
             })??;
-            resolved_sources[idx] = Some(sources);
+            resolved_sources[idx][stat_pos] = sources;
         }
-        for ((data, shape, outer, statistical_layer), layer_sources) in
+        for ((data, shape, outer, statistical_layer, projected), layer_sources) in
             var_shapes.into_iter().zip(resolved_sources)
         {
-            if let Some(layer_sources) = layer_sources {
-                let decode_scratch_bytes = if row_count == 0 {
-                    0
-                } else {
-                    crate::statistic::decode_scratch_bytes(outer, spatial.points.len())?
-                };
+            if is_statistical {
+                if !projected || row_count == 0 {
+                    planned_vars.push(PlannedVariable {
+                        data: Arc::new(data),
+                        shape,
+                        chunk_shape: outer,
+                        projected,
+                        statistical_layer,
+                        layer_sources: Vec::new(),
+                        decode_scratch_bytes: 0,
+                        spatial_points: Arc::from([]),
+                        blocks: BlockPlan {
+                            tasks: Vec::new(),
+                            shards: Vec::new(),
+                        },
+                    });
+                    continue;
+                }
+                let decode_scratch_bytes =
+                    crate::statistic::decode_scratch_bytes(outer, spatial.points.len())?;
                 // Streaming Zstd holds only `decode_scratch_bytes` (3.5 MiB +
                 // selected point output), not the full compressed layer.
                 let decode_work_bytes = decode_scratch_bytes;
@@ -827,61 +887,58 @@ where
                 // so planning one lead yields the canonical chunk-ordered point slots
                 // without duplicating them across every lead. Precompute byte offsets
                 // and output row ranges once for O(1) scatter during decode.
-                let spatial_points: Arc<[StatisticalPoint]> = if row_count == 0 {
-                    Arc::from([])
-                } else {
-                    let single_lead = [lead_indices[0]];
-                    let single_plan = plan_variable_blocks(
-                        &BlockSelection {
-                            shape,
-                            chunk_shape: outer,
-                            init_index: init_match.index as u64,
-                            lead_indices: &single_lead,
-                            points: &spatial.points,
-                            shard_shape: None,
-                        },
-                        &mut remaining_task_budget,
-                    )?;
-                    debug_assert_eq!(single_plan.tasks.len(), 1);
-                    let stride_lon = outer.longitude;
-                    let pts: Vec<StatisticalPoint> = single_plan
-                        .tasks
-                        .into_iter()
-                        .next()
-                        .map(|task| {
-                            task.points
-                                .into_iter()
-                                .map(|pt| {
-                                    let byte_offset =
-                                        (pt.local_lat * stride_lon + pt.local_lon) as usize * 4;
-                                    let range = spatial.point_rows(pt.source).ok_or(
-                                        BlockError::PointOutOfRange {
-                                            point: pt.source,
-                                            shape,
-                                        },
-                                    )?;
-                                    let row_start = u32::try_from(range.start).map_err(|_| {
-                                        ReaderError::Budget("row offset overflow".into())
-                                    })?;
-                                    let row_end = u32::try_from(range.end).map_err(|_| {
-                                        ReaderError::Budget("row offset overflow".into())
-                                    })?;
-                                    Ok::<_, ReaderError>(StatisticalPoint {
-                                        byte_offset,
-                                        row_start,
-                                        row_end,
-                                    })
+                let single_lead = [lead_indices[0]];
+                let single_plan = plan_variable_blocks(
+                    &BlockSelection {
+                        shape,
+                        chunk_shape: outer,
+                        init_index: init_match.index as u64,
+                        lead_indices: &single_lead,
+                        points: &spatial.points,
+                        shard_shape: None,
+                    },
+                    &mut remaining_task_budget,
+                )?;
+                debug_assert_eq!(single_plan.tasks.len(), 1);
+                let stride_lon = outer.longitude;
+                let pts: Vec<StatisticalPoint> = single_plan
+                    .tasks
+                    .into_iter()
+                    .next()
+                    .map(|task| {
+                        task.points
+                            .into_iter()
+                            .map(|pt| {
+                                let byte_offset =
+                                    (pt.local_lat * stride_lon + pt.local_lon) as usize * 4;
+                                let range = spatial.point_rows(pt.source).ok_or(
+                                    BlockError::PointOutOfRange {
+                                        point: pt.source,
+                                        shape,
+                                    },
+                                )?;
+                                let row_start = u32::try_from(range.start).map_err(|_| {
+                                    ReaderError::Budget("row offset overflow".into())
+                                })?;
+                                let row_end = u32::try_from(range.end).map_err(|_| {
+                                    ReaderError::Budget("row offset overflow".into())
+                                })?;
+                                Ok::<_, ReaderError>(StatisticalPoint {
+                                    byte_offset,
+                                    row_start,
+                                    row_end,
                                 })
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                        .transpose()?
-                        .unwrap_or_default();
-                    Arc::from(pts)
-                };
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let spatial_points: Arc<[StatisticalPoint]> = Arc::from(pts);
                 planned_vars.push(PlannedVariable {
                     data: Arc::new(data),
                     shape,
                     chunk_shape: outer,
+                    projected,
                     statistical_layer,
                     layer_sources,
                     decode_scratch_bytes,
@@ -895,6 +952,23 @@ where
                 let inner = shard_shape_of(&data)?;
                 let chunk_shape = inner.unwrap_or(outer);
                 let shard_shape = inner.map(|_| outer);
+                if !projected {
+                    planned_vars.push(PlannedVariable {
+                        data: Arc::new(data),
+                        shape,
+                        chunk_shape,
+                        projected: false,
+                        statistical_layer: None,
+                        layer_sources: Vec::new(),
+                        decode_scratch_bytes: 0,
+                        spatial_points: Arc::from([]),
+                        blocks: BlockPlan {
+                            tasks: Vec::new(),
+                            shards: Vec::new(),
+                        },
+                    });
+                    continue;
+                }
                 let bytes = if row_count == 0 {
                     0
                 } else {
@@ -929,6 +1003,7 @@ where
                     data: Arc::new(data),
                     shape,
                     chunk_shape,
+                    projected: true,
                     statistical_layer: None,
                     layer_sources: Vec::new(),
                     decode_scratch_bytes: 0,
@@ -945,6 +1020,7 @@ where
                 snapshot_id: &snapshot_id,
                 region_ids,
                 points,
+                projected_var_count,
             };
             let overhead = layout.estimate_overhead(
                 var_meta
@@ -952,12 +1028,21 @@ where
                     .map(|(name, units)| (name.as_str(), units.as_deref())),
                 &spatial.entities,
             )?;
-            let one_lead = layout.estimate_per_lead(rows_per_lead, variable_count, &spatial.entities)?;
+            let one_lead =
+                layout.estimate_per_lead(rows_per_lead, projected_var_count, &spatial.entities)?;
             let min_result = overhead
                 .checked_add(one_lead)
                 .ok_or_else(|| ReaderError::Budget("result buffer size overflow".into()))?;
             projected_buffer_bytes = check_decode_budget(min_result, max_decode_work_bytes)?;
         }
+
+        let total_rows = if is_statistical {
+            row_count
+                .checked_mul(statistic_indices.len())
+                .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?
+        } else {
+            row_count
+        };
 
         Ok(Self {
             variables: planned_vars,
@@ -967,9 +1052,12 @@ where
             init_micros: query.init_micros,
             leads,
             spatial,
-            row_count,
+            row_count: total_rows,
             region_ids: region_ids.to_vec(),
             points: points.to_vec(),
+            statistic_labels: requested_stats,
+            emit_statistic_in_batch,
+            projected_var_count,
             max_decode_work_bytes,
             projected_buffer_bytes,
             session: Some(repo.session()),
@@ -1032,6 +1120,7 @@ where
             snapshot_id: &self.snapshot_id,
             region_ids: &self.region_ids,
             points: &self.points,
+            projected_var_count: self.projected_var_count,
         }
         .estimate(
             self.variables
@@ -1041,7 +1130,11 @@ where
         )
     }
 
-    fn build_window(&self, leads: &[LeadTimeMatch]) -> Result<ColumnarResult, ReaderError> {
+    fn build_window(
+        &self,
+        leads: &[LeadTimeMatch],
+        statistic_label: Option<&str>,
+    ) -> Result<ColumnarResult, ReaderError> {
         let rows_per_lead = self.spatial.latitude.len();
         let window_rows = leads
             .len()
@@ -1081,13 +1174,30 @@ where
             values: self
                 .variables
                 .iter()
-                .map(|_| vec![f32::NAN; window_rows])
+                .map(|v| {
+                    if v.projected {
+                        vec![f32::NAN; window_rows]
+                    } else {
+                        Vec::new()
+                    }
+                })
                 .collect(),
             validities: self
                 .variables
                 .iter()
-                .map(|_| vec![0; window_rows.div_ceil(8)])
+                .map(|v| {
+                    if v.projected {
+                        vec![0; window_rows.div_ceil(8)]
+                    } else {
+                        Vec::new()
+                    }
+                })
                 .collect(),
+            statistic: if self.emit_statistic_in_batch {
+                statistic_label.map(str::to_owned)
+            } else {
+                None
+            },
         })
     }
 
@@ -1150,10 +1260,13 @@ where
         }
 
         let rows_per_lead = self.spatial.latitude.len();
-        let mut result = self.build_window(&self.leads)?;
+        let mut result = self.build_window(&self.leads, self.statistic_labels.first().map(String::as_str))?;
         let options = CodecOptions::default();
 
         for (var_idx, var) in self.variables.iter().enumerate() {
+            if !var.projected {
+                continue;
+            }
             let col_values = &mut result.values[var_idx];
             let col_validity = &mut result.validities[var_idx];
             for task in &var.blocks.tasks {
@@ -1283,6 +1396,7 @@ struct ResultLayout<'a> {
     snapshot_id: &'a str,
     region_ids: &'a [String],
     points: &'a [PointMeta],
+    projected_var_count: usize,
 }
 
 impl ResultLayout<'_> {
@@ -1392,12 +1506,11 @@ impl ResultLayout<'_> {
         entities: &[u32],
     ) -> Result<u64, ReaderError> {
         let overflow = || ReaderError::Budget("result buffer size overflow".into());
-        let variable_count = variables.len();
         let overhead = self.estimate_overhead(variables.by_ref(), entities)?;
         if self.row_count == 0 {
             return Ok(overhead);
         }
-        let body = self.estimate_per_lead(self.row_count, variable_count, entities)?;
+        let body = self.estimate_per_lead(self.row_count, self.projected_var_count, entities)?;
         overhead.checked_add(body).ok_or_else(overflow)
     }
 }
@@ -1694,9 +1807,14 @@ mod tests {
             snapshot_id: "snapshot",
             region_ids: &[],
             points: &points,
+            projected_var_count: 1,
         };
         let narrow = layout.estimate([("", None)].into_iter(), &[0]).unwrap();
-        let wide = layout.estimate([("", None); 9].into_iter(), &[0]).unwrap();
+        let wide_layout = ResultLayout {
+            projected_var_count: 9,
+            ..layout
+        };
+        let wide = wide_layout.estimate([("", None); 9].into_iter(), &[0]).unwrap();
         let column_headers = size_of::<String>()
             + size_of::<Option<String>>()
             + size_of::<Vec<f32>>()
@@ -1712,7 +1830,7 @@ mod tests {
         }];
         let longer_layout = ResultLayout {
             points: &longer_id,
-            ..layout
+            ..wide_layout
         };
         let larger = longer_layout
             .estimate([("", None); 9].into_iter(), &[0])
@@ -1742,6 +1860,7 @@ mod tests {
             snapshot_id: "0123456789ABCDEFGHJK",
             region_ids: &region_ids,
             points: &[],
+            projected_var_count: 1,
         };
         let result_bytes = layout
             .estimate([("2m_temperature", Some("K"))].into_iter(), &entities)
@@ -1894,8 +2013,9 @@ mod tests {
                 data: Arc::new(data),
                 shape,
                 chunk_shape: outer,
-                statistical_layer: Some((layer, 0)),
-                layer_sources: sources,
+                projected: true,
+                statistical_layer: Some(layer),
+                layer_sources: vec![sources],
                 decode_scratch_bytes: scratch,
                 spatial_points,
                 blocks: BlockPlan {
@@ -1931,6 +2051,9 @@ mod tests {
             row_count: 6,
             region_ids: Vec::new(),
             points: Vec::new(),
+            statistic_labels: vec!["mean".into()],
+            emit_statistic_in_batch: false,
+            projected_var_count: 1,
             max_decode_work_bytes: scratch,
             projected_buffer_bytes: scratch,
             session: None,
