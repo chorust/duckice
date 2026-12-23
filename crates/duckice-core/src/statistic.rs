@@ -13,71 +13,11 @@ use zarrs::array::{Array, ArrayMetadata, ArrayMetadataV3, FillValue};
 use zarrs::storage::{AsyncReadableStorageTraits, StoreKey};
 use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, ResetDirective};
 
-use crate::array::{decode_fill_value, open_coordinate, ArrayShape, LayoutError};
+use crate::array::{decode_fill_value, LayoutError};
 use crate::blocks::GridShape;
 use crate::reader::{ReaderError, StatisticalPoint, MAX_DECODE_BUFFER_BYTES};
 use crate::runtime::Execution;
 use crate::session::{redact, SessionError};
-
-#[cfg(test)]
-pub(crate) async fn select<S: AsyncReadableStorageTraits + 'static>(
-    store: Arc<S>,
-    requested: &str,
-) -> Result<(ArrayShape, u64), ReaderError> {
-    let (shape, indices) = select_many(store, &[requested.to_owned()]).await?;
-    Ok((shape, indices[0]))
-}
-
-pub(crate) async fn select_many<S: AsyncReadableStorageTraits + 'static>(
-    store: Arc<S>,
-    requested: &[String],
-) -> Result<(ArrayShape, Vec<u64>), ReaderError> {
-    if requested.is_empty() {
-        return Err(
-            LayoutError::new("statistic", "at least one statistic label is required").into(),
-        );
-    }
-    let axis = open_coordinate(store, "statistic").await?;
-    let mut seen = std::collections::HashSet::new();
-    let mut positions = std::collections::HashMap::with_capacity(axis.shape.shape[0] as usize);
-    let mut index = 0u64;
-    for chunk in 0..axis.array.chunk_grid_shape()[0] {
-        let labels: Vec<String> = axis
-            .array
-            .async_retrieve_chunk_if_exists(&[chunk])
-            .await
-            .map_err(|e| {
-                SessionError::Transport(redact(&format!("reading statistic failed: {e}")))
-            })?
-            .ok_or_else(|| {
-                LayoutError::new("statistic", format!("missing coordinate chunk {chunk}"))
-            })?;
-        // Ignore padding beyond the end of the coordinate axis.
-        for label in labels
-            .into_iter()
-            .take((axis.shape.shape[0] - index) as usize)
-        {
-            if label.trim().is_empty() || !seen.insert(label.clone()) {
-                return Err(
-                    LayoutError::new("statistic", "labels must be non-blank and unique").into(),
-                );
-            }
-            positions.insert(label, index);
-            index += 1;
-        }
-    }
-    let mut selected = Vec::with_capacity(requested.len());
-    for label in requested {
-        let Some(&idx) = positions.get(label) else {
-            return Err(crate::coordinates::CoordinateError::from(
-                crate::coordinates::SelectionError::StatisticNotFound,
-            )
-            .into());
-        };
-        selected.push(idx);
-    }
-    Ok((axis.shape, selected))
-}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -662,6 +602,7 @@ impl ReusableZstdDecoder {
         Ok(state.values)
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_slice(
         &mut self,
         layer: Layer,

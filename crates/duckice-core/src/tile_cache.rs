@@ -158,7 +158,7 @@ impl TileCache {
 
     /// Read requested points (sorted by source `byte_offset`) from `.ditl`.
     /// Returns `None` on miss or after self-healing a corrupt file.
-    pub fn read_layer(
+    pub(crate) fn read_layer(
         &self,
         key: &[u8; 32],
         shape: GridShape,

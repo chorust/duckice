@@ -106,6 +106,8 @@ pub struct DuckIceScan {
 pub(crate) struct ScanInner {
     pub(crate) request: CopiedRequest,
     pub(crate) execution: Execution,
+    /// Keeps the owning runtime alive for the scan's lifetime; read directly under `test-probes`.
+    #[cfg_attr(not(feature = "test-probes"), allow(dead_code))]
     pub(crate) database: Arc<DatabaseRuntime>,
     pub(crate) transport: Arc<TransportRuntime>,
     pub(crate) meta_cache: Arc<duckice_core::cache::MetaCache>,
