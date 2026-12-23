@@ -48,11 +48,17 @@ typedef struct DuckIceRequest {
     uint64_t point_count;
     DuckIceBytes statistic; /* {NULL, 0} when omitted */
     uint64_t execution_timeout_sec; /* 0 uses the 300 s default */
+    uint64_t projected_var_mask; /* valid when DUCKICE_FLAG_PROJECTED_VARS is set */
+    const DuckIceBytes *statistics; /* reserved for multi-statistic reads */
+    uint64_t statistic_count;
+    uint64_t meta_cache_bytes; /* 0 uses default; wired in L7 */
+    DuckIceBytes cache_dir; /* {NULL, 0} disables local tile cache */
+    uint64_t cache_max_bytes; /* 0 disables local tile cache */
 } DuckIceRequest;
 
 typedef struct DuckIceColumn {
     uint32_t kind;
-    uint32_t reserved;
+    uint32_t flags;
     uint64_t count;
     const uint8_t *validity;
     const uint8_t *data;
@@ -74,7 +80,7 @@ typedef struct DuckIceError {
 } DuckIceError;
 
 enum DuckIceAbiVersion {
-    DUCKICE_ABI_VERSION = 4,
+    DUCKICE_ABI_VERSION = 5,
 };
 
 enum DuckIceStatus {
@@ -90,6 +96,11 @@ enum DuckIceRequestFlags {
     DUCKICE_FLAG_EXPLICIT_SNAPSHOT = 2,
     DUCKICE_FLAG_MATCH_NEAREST = 4,
     DUCKICE_FLAG_WIDE_VARIABLES = 8,
+    DUCKICE_FLAG_PROJECTED_VARS = 16,
+};
+
+enum DuckIceColumnFlags {
+    DUCKICE_COLUMN_FLAG_CONSTANT = 1,
 };
 
 enum DuckIceOperation {
@@ -161,7 +172,7 @@ static_assert(alignof(DuckIcePoint) == 8, "DuckIcePoint alignment changed");
 static_assert(offsetof(DuckIcePoint, id) == 0, "DuckIcePoint.id offset changed");
 static_assert(offsetof(DuckIcePoint, latitude) == 16, "DuckIcePoint.latitude offset changed");
 static_assert(offsetof(DuckIcePoint, longitude) == 24, "DuckIcePoint.longitude offset changed");
-static_assert(sizeof(DuckIceRequest) == 208, "DuckIceRequest layout changed");
+static_assert(sizeof(DuckIceRequest) == 264, "DuckIceRequest layout changed");
 static_assert(alignof(DuckIceRequest) == 8, "DuckIceRequest alignment changed");
 static_assert(offsetof(DuckIceRequest, variables) == 80, "DuckIceRequest.variables offset changed");
 static_assert(offsetof(DuckIceRequest, init_us) == 96, "DuckIceRequest.init_us offset changed");
@@ -169,6 +180,12 @@ static_assert(offsetof(DuckIceRequest, regions) == 152, "DuckIceRequest.regions 
 static_assert(offsetof(DuckIceRequest, points) == 168, "DuckIceRequest.points offset changed");
 static_assert(offsetof(DuckIceRequest, statistic) == 184, "DuckIceRequest.statistic offset changed");
 static_assert(offsetof(DuckIceRequest, execution_timeout_sec) == 200, "DuckIceRequest.execution_timeout_sec offset changed");
+static_assert(offsetof(DuckIceRequest, projected_var_mask) == 208, "DuckIceRequest.projected_var_mask offset changed");
+static_assert(offsetof(DuckIceRequest, statistics) == 216, "DuckIceRequest.statistics offset changed");
+static_assert(offsetof(DuckIceRequest, statistic_count) == 224, "DuckIceRequest.statistic_count offset changed");
+static_assert(offsetof(DuckIceRequest, meta_cache_bytes) == 232, "DuckIceRequest.meta_cache_bytes offset changed");
+static_assert(offsetof(DuckIceRequest, cache_dir) == 240, "DuckIceRequest.cache_dir offset changed");
+static_assert(offsetof(DuckIceRequest, cache_max_bytes) == 256, "DuckIceRequest.cache_max_bytes offset changed");
 static_assert(sizeof(DuckIceColumn) == 56, "DuckIceColumn layout changed");
 static_assert(alignof(DuckIceColumn) == 8, "DuckIceColumn alignment changed");
 static_assert(sizeof(DuckIceBatch) == 24, "DuckIceBatch layout changed");

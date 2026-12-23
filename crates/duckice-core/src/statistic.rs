@@ -1,15 +1,19 @@
 //! Statistical forecasts store one global zstd frame per init/statistic/lead.
 //! Decode in source order, keeping only requested points even across the x seam.
 
-use std::io::Read;
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use icechunk::format::manifest::{Checksum, ChunkPayload};
+use icechunk::format::{ChunkIndices, Path as IcechunkPath};
+use icechunk::session::Session;
 use serde::Deserialize;
 use zarrs::array::{Array, ArrayMetadata, ArrayMetadataV3, FillValue};
 use zarrs::storage::{AsyncReadableStorageTraits, StoreKey};
+use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, ResetDirective};
 
-use crate::array::{decode_fill_value, open_coordinate, ArrayShape, DataArray, LayoutError};
+use crate::array::{decode_fill_value, open_coordinate, ArrayShape, LayoutError};
 use crate::blocks::{GridShape, PointSlot};
 use crate::reader::{ReaderError, MAX_DECODE_BUFFER_BYTES};
 use crate::runtime::Execution;
@@ -125,6 +129,30 @@ pub(crate) async fn open_layer<S: AsyncReadableStorageTraits + 'static>(
 
 const WINDOW_LOG: u32 = 23;
 const BUFFER_BYTES: usize = 128 * 1024;
+/// Measured steady-state RAM per active streaming Zstd decoder (2.47 MiB
+/// libzstd C VmRSS + ~0.97 MiB Rust buffers/DCtx for WN3 2 MiB window frames).
+pub(crate) const STREAM_BUFFER_BYTES: u64 = 7 * 512 * 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) enum LayerSource {
+    Missing,
+    Inline(Bytes),
+    NativeRef {
+        path: IcechunkPath,
+        coords: ChunkIndices,
+        length: u64,
+    },
+    Virtual {
+        url: String,
+        range: Range<u64>,
+        checksum: Option<Checksum>,
+    },
+    #[cfg(test)]
+    StoreFallback {
+        key: StoreKey,
+        length: u64,
+    },
+}
 
 fn layer_bytes(shape: GridShape) -> Result<usize, ReaderError> {
     shape
@@ -136,125 +164,312 @@ fn layer_bytes(shape: GridShape) -> Result<usize, ReaderError> {
         .ok_or_else(|| ReaderError::Budget("statistical layer exceeds decode budget".into()))
 }
 
-pub(crate) fn decode_scratch_bytes(shape: GridShape, points: usize) -> Result<u64, ReaderError> {
-    let length = layer_bytes(shape)?;
-    // A bounded zstd window, decoder scratch, streaming read buffer and output.
-    Ok(((1 << WINDOW_LOG) + 1024 * 1024 + length.min(BUFFER_BYTES) + points * 4) as u64)
+pub(crate) fn decode_scratch_bytes(_shape: GridShape, points: usize) -> Result<u64, ReaderError> {
+    // Budget 3.5 MiB per active streaming decoder (covers libzstd 2 MiB C
+    // window + Rust buffers), plus point output slice. Frames declaring larger
+    // windows up to WINDOW_LOG (8 MiB) remain accepted by DCtx.
+    Ok(STREAM_BUFFER_BYTES + (points as u64) * 4)
 }
 
-pub(crate) async fn layer_sizes<S: AsyncReadableStorageTraits + 'static>(
-    array: &Array<S>,
+/// Resolve every lead's chunk payload in a single node lookup and concurrent
+/// manifest fetch, validating all compressed lengths and virtual prefixes before
+/// issuing any variable data GETs.
+pub(crate) async fn resolve_layers(
+    session: &Session,
+    is_wn3: bool,
+    var_name: &str,
     shape: GridShape,
     init: u64,
     statistic: u64,
     leads: &[u64],
-) -> Result<Vec<u64>, ReaderError> {
+) -> Result<Vec<LayerSource>, ReaderError> {
     if leads.is_empty() {
         return Ok(Vec::new());
     }
     let length = layer_bytes(shape)?;
     let limit = zstd::zstd_safe::compress_bound(length) as u64;
-    let store = array.storage();
-    let mut sizes = Vec::with_capacity(leads.len());
-    for &lead in leads {
-        // Icechunk resolves this size from the pinned snapshot's manifest. No
-        // variable payload is read, even when a later lead is over budget.
-        let size = store
-            .size_key(&array.chunk_key(&[init, statistic, lead, 0, 0]))
-            .await
-            .map_err(|e| {
-                SessionError::Transport(redact(&format!(
-                    "checking statistical layer size failed: {e}"
-                )))
-            })?
-            .unwrap_or(0);
-        if size > limit {
-            return Err(ReaderError::Budget("oversized compressed layer".into()));
-        }
-        sizes.push(size);
+    let path = IcechunkPath::try_from(format!("/{var_name}").as_str())
+        .map_err(|e| LayoutError::new(var_name, e.to_string()))?;
+    let coords: Vec<ChunkIndices> = leads
+        .iter()
+        .map(|&lead| {
+            let indices = [init, statistic, lead, 0, 0]
+                .into_iter()
+                .map(|v| u32::try_from(v).map_err(|_| LayoutError::new(var_name, "chunk index overflow")))
+                .collect::<Result<Vec<u32>, _>>()?;
+            Ok::<_, ReaderError>(ChunkIndices(indices))
+        })
+        .collect::<Result<_, _>>()?;
+    let payloads = session
+        .get_chunk_refs_batch(&path, &coords)
+        .await
+        .map_err(|e| {
+            SessionError::Transport(redact(&format!(
+                "resolving statistical layer manifest failed: {e}"
+            )))
+        })?;
+    let mut sources = Vec::with_capacity(leads.len());
+    for (payload, coord) in payloads.into_iter().zip(coords) {
+        let source = match payload {
+            None => LayerSource::Missing,
+            Some(ChunkPayload::Inline(bytes)) => {
+                if bytes.len() as u64 > limit {
+                    return Err(ReaderError::Budget("oversized compressed layer".into()));
+                }
+                LayerSource::Inline(bytes)
+            }
+            Some(ChunkPayload::Ref(chunk_ref)) => {
+                if chunk_ref.length > limit {
+                    return Err(ReaderError::Budget("oversized compressed layer".into()));
+                }
+                LayerSource::NativeRef {
+                    path: path.clone(),
+                    coords: coord,
+                    length: chunk_ref.length,
+                }
+            }
+            Some(ChunkPayload::Virtual(vref)) => {
+                if !is_wn3 {
+                    return Err(SessionError::Transport(
+                        "virtual chunks are only permitted for published WeatherNext 3 repositories"
+                            .into(),
+                    )
+                    .into());
+                }
+                let end = vref
+                    .offset
+                    .checked_add(vref.length)
+                    .ok_or_else(|| ReaderError::Budget("oversized compressed layer".into()))?;
+                if vref.length > limit {
+                    return Err(ReaderError::Budget("oversized compressed layer".into()));
+                }
+                crate::transport::wn3_chunk_key(vref.location.url())
+                    .map_err(|_| SessionError::Transport("invalid WeatherNext 3 chunk location".into()))?;
+                let range = vref.offset..end;
+                crate::transport::validate_wn3_range(&range)
+                    .map_err(|_| ReaderError::Budget("oversized compressed layer".into()))?;
+                LayerSource::Virtual {
+                    url: vref.location.url().to_owned(),
+                    range,
+                    checksum: vref.checksum,
+                }
+            }
+            Some(_) => LayerSource::Missing,
+        };
+        sources.push(source);
     }
-    Ok(sizes)
+    Ok(sources)
 }
 
 pub(crate) fn missing_fill_value(name: &str, fill_value: &FillValue) -> Result<f32, ReaderError> {
     decode_fill_value(fill_value).ok_or_else(|| LayoutError::new(name, "invalid float32 fill").into())
 }
 
-pub(crate) async fn fetch<S: AsyncReadableStorageTraits + 'static>(
-    data: &DataArray<S>,
-    init: u64,
-    statistic: u64,
-    lead: u64,
-    shape: GridShape,
-) -> Result<Option<Bytes>, ReaderError> {
-    let failure = |message: String| {
-        SessionError::Transport(redact(&format!(
-            "reading {} layer failed: {message}",
-            data.name
-        )))
-    };
-    let Some(encoded) = data
-        .array
-        .async_retrieve_encoded_chunk(&[init, statistic, lead, 0, 0])
-        .await
-        .map_err(|e| failure(e.to_string()))?
-    else {
-        return Ok(None);
-    };
-    let length = layer_bytes(shape)?;
-    if encoded.len() > zstd::zstd_safe::compress_bound(length) {
-        return Err(ReaderError::Budget("oversized compressed layer".into()));
-    }
-    Ok(Some(encoded))
+/// Reusable streaming Zstd decompression context and output buffer.
+pub(crate) struct ReusableZstdDecoder {
+    dctx: DCtx<'static>,
+    out_buf: Vec<u8>,
 }
 
-impl Layer {
-    pub(crate) fn decode_samples(
-        self,
+impl ReusableZstdDecoder {
+    pub(crate) fn new() -> Result<Self, ReaderError> {
+        let mut dctx = DCtx::create();
+        dctx.set_parameter(DParameter::WindowLogMax(WINDOW_LOG))
+            .map_err(|code| {
+                SessionError::Transport(format!("zstd window limit error: {code}"))
+            })?;
+        Ok(Self {
+            dctx,
+            out_buf: vec![0u8; BUFFER_BYTES],
+        })
+    }
+
+    pub(crate) fn begin_layer(
+        &mut self,
+        layer: Layer,
+        name: &str,
+        shape: GridShape,
+        expected_encoded_len: Option<u64>,
+    ) -> Result<LayerStreamState, ReaderError> {
+        self.dctx
+            .reset(ResetDirective::SessionOnly)
+            .map_err(|code| {
+                SessionError::Transport(redact(&format!(
+                    "reading {name} layer failed: zstd reset error {code}"
+                )))
+            })?;
+        let expected_decoded_len = layer_bytes(shape)?;
+        if let Some(len) = expected_encoded_len {
+            if len > zstd::zstd_safe::compress_bound(expected_decoded_len) as u64 {
+                return Err(ReaderError::Budget("oversized compressed layer".into()));
+            }
+        }
+        Ok(LayerStreamState {
+            layer,
+            expected_decoded_len,
+            expected_encoded_len,
+            stride_lon: shape.longitude,
+            carry_len: 0,
+            emitted_bytes: 0,
+            consumed_bytes: 0,
+            next_point_idx: 0,
+            frame_done: false,
+            values: Vec::new(),
+        })
+    }
+
+    pub(crate) fn feed(
+        &mut self,
+        state: &mut LayerStreamState,
+        name: &str,
+        input: &[u8],
+        points: &[PointSlot],
+        execution: &Execution,
+        is_cancelled: &impl Fn() -> bool,
+    ) -> Result<(), ReaderError> {
+        let failure = |message: String| {
+            SessionError::Transport(redact(&format!("reading {name} layer failed: {message}")))
+        };
+        if input.is_empty() {
+            return Ok(());
+        }
+        if state.frame_done {
+            return Err(failure("unexpected trailing layer data".into()).into());
+        }
+        if state.values.capacity() == 0 && !points.is_empty() {
+            state.values.reserve(points.len());
+        }
+        state.consumed_bytes = state.consumed_bytes.saturating_add(input.len() as u64);
+        if let Some(max_len) = state.expected_encoded_len {
+            if state.consumed_bytes > max_len {
+                return Err(failure("layer exceeds manifest length".into()).into());
+            }
+        }
+
+        let mut in_buf = InBuffer::around(input);
+        while in_buf.pos() < input.len() {
+            execution.check_active()?;
+            if is_cancelled() {
+                return Err(failure("HTTPS request cancelled".into()).into());
+            }
+            if state.frame_done {
+                return Err(failure("unexpected trailing layer data".into()).into());
+            }
+            let max_out = self.out_buf.len().min(
+                state
+                    .expected_decoded_len
+                    .saturating_sub(state.emitted_bytes)
+                    .saturating_add(state.carry_len),
+            );
+            let mut out_buf = OutBuffer::around_pos(&mut self.out_buf[..max_out], state.carry_len);
+            let before_out = out_buf.pos();
+            let ret = self
+                .dctx
+                .decompress_stream(&mut out_buf, &mut in_buf)
+                .map_err(|code| {
+                    failure(zstd::zstd_safe::get_error_name(code).to_owned())
+                })?;
+            let filled = out_buf.pos();
+            if filled == before_out && ret != 0 && in_buf.pos() == input.len() {
+                break;
+            }
+            if filled == before_out && ret != 0 && filled == max_out {
+                return Err(failure("unexpected trailing layer data".into()).into());
+            }
+            // Only inspect complete 4-byte f32 samples; carry any 0..3 tail bytes.
+            let complete = filled & !3;
+            if complete > 0 {
+                let start = state.emitted_bytes;
+                let end = start + complete;
+                while state.next_point_idx < points.len() {
+                    let pt = &points[state.next_point_idx];
+                    let position = (pt.local_lat * state.stride_lon + pt.local_lon) as usize * 4;
+                    if position >= end {
+                        break;
+                    }
+                    let i = position - start;
+                    let raw = f32::from_le_bytes(self.out_buf[i..i + 4].try_into().unwrap());
+                    let val = if state.layer.scale == 1.0 && state.layer.offset == 0.0 {
+                        raw
+                    } else if state.layer.scale == 1.0 {
+                        raw + state.layer.offset
+                    } else {
+                        raw / state.layer.scale + state.layer.offset
+                    };
+                    state.values.push(val);
+                    state.next_point_idx += 1;
+                }
+                state.emitted_bytes = end;
+                let leftover = filled - complete;
+                if leftover > 0 {
+                    self.out_buf.copy_within(complete..filled, 0);
+                }
+                state.carry_len = leftover;
+            } else {
+                state.carry_len = filled;
+            }
+            if ret == 0 {
+                state.frame_done = true;
+                if in_buf.pos() < input.len() {
+                    return Err(failure("unexpected trailing layer data".into()).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        &self,
+        state: LayerStreamState,
+        name: &str,
+    ) -> Result<Vec<f32>, ReaderError> {
+        let failure = |message: String| {
+            SessionError::Transport(redact(&format!("reading {name} layer failed: {message}")))
+        };
+        if !state.frame_done || state.carry_len != 0 {
+            return Err(failure("truncated zstd layer frame".into()).into());
+        }
+        if let Some(expected) = state.expected_encoded_len {
+            if state.consumed_bytes != expected {
+                return Err(failure(
+                    "statistical layer length differs from the snapshot manifest".into(),
+                )
+                .into());
+            }
+        }
+        if state.emitted_bytes != state.expected_decoded_len {
+            return Err(failure("truncated decoded layer payload".into()).into());
+        }
+        Ok(state.values)
+    }
+
+    pub(crate) fn decode_slice(
+        &mut self,
+        layer: Layer,
         name: &str,
         encoded: &[u8],
         shape: GridShape,
         points: &[PointSlot],
         execution: &Execution,
-        is_cancelled: impl Fn() -> bool,
+        is_cancelled: &impl Fn() -> bool,
     ) -> Result<Vec<f32>, ReaderError> {
-        let failure = |message: String| {
-            SessionError::Transport(redact(&format!("reading {name} layer failed: {message}")))
-        };
-        let length = layer_bytes(shape)?;
-        if encoded.len() > zstd::zstd_safe::compress_bound(length) {
-            return Err(ReaderError::Budget("oversized compressed layer".into()));
-        }
-        let io_error = |e: std::io::Error| failure(e.to_string());
-        let mut decoder = zstd::Decoder::with_buffer(encoded).map_err(io_error)?;
-        decoder.window_log_max(WINDOW_LOG).map_err(io_error)?;
-        let mut buffer = vec![0; length.min(BUFFER_BYTES)];
-        let mut values = Vec::with_capacity(points.len());
-        let mut points = points.iter().peekable();
-        for start in (0..length).step_by(BUFFER_BYTES) {
-            execution.check_active()?;
-            if is_cancelled() {
-                return Err(failure("HTTPS request cancelled".into()).into());
-            }
-            let n = buffer.len().min(length - start);
-            decoder.read_exact(&mut buffer[..n]).map_err(io_error)?;
-            // Block planning sorts points by source row, then column within a chunk.
-            while let Some(point) = points.peek() {
-                let position = (point.local_lat * shape.longitude + point.local_lon) as usize * 4;
-                if position >= start + n {
-                    break;
-                }
-                let i = position - start;
-                let value = f32::from_le_bytes(buffer[i..i + 4].try_into().unwrap());
-                values.push(value / self.scale + self.offset);
-                points.next();
-            }
-        }
-        if decoder.read(&mut buffer[..1]).map_err(io_error)? != 0 {
-            return Err(failure("unexpected trailing layer data".into()).into());
-        }
-        Ok(values)
+        let mut state = self.begin_layer(layer, name, shape, Some(encoded.len() as u64))?;
+        self.feed(&mut state, name, encoded, points, execution, is_cancelled)?;
+        self.finish(state, name)
     }
+}
+
+pub(crate) struct LayerStreamState {
+    layer: Layer,
+    expected_decoded_len: usize,
+    expected_encoded_len: Option<u64>,
+    stride_lon: u64,
+    carry_len: usize,
+    emitted_bytes: usize,
+    consumed_bytes: u64,
+    next_point_idx: usize,
+    frame_done: bool,
+    values: Vec<f32>,
 }
 
 #[cfg(test)]

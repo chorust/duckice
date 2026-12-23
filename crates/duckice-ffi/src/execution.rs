@@ -1100,6 +1100,12 @@ mod tests {
             point_count: 0,
             statistic: empty_bytes(),
             execution_timeout_sec: 0,
+            projected_var_mask: 0,
+            statistics: ptr::null(),
+            statistic_count: 0,
+            meta_cache_bytes: 0,
+            cache_dir: empty_bytes(),
+            cache_max_bytes: 0,
         }
     }
 
@@ -1129,7 +1135,7 @@ mod tests {
         let values = vec![value].into_boxed_slice();
         let columns = vec![Column {
             kind: crate::abi::COLUMN_BIGINT,
-            reserved: 0,
+            flags: 0,
             count: 1,
             validity: ptr::null(),
             data: values.as_ptr().cast::<u8>(),

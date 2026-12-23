@@ -108,14 +108,14 @@ def main() -> int:
         print(f"[INFO] baseline M1 requests={len(server.logs)} bodyless_requests={bodyless_requests} response_body_bytes={baseline_body_bytes} category_requests={baseline_category_requests} category_bytes={baseline_categories} first_row_seconds={first_batch_seconds:.6f} python_process_peak_rss_kib={process_peak_rss_kib}", flush=True)
         check("baseline contacted variable chunk objects", bool(read_variable), str(read_variable))
 
-        # Small geometry input, but repeating long IDs over the grid would
-        # exceed the result and decoder budget before any variable decode.
+        # Small geometry input, but staging 40 x 20 KiB IDs across two
+        # buffered 4096-row batches exceeds the 128 MiB budget before decode.
         box = polygon_wkb([(-3.5, -2.5), (2.5, -2.5), (2.5, 2.5), (-3.5, 2.5)])
         oversized_result = (
             "SELECT count(*) FROM read_icechunk_regions("
             f"'{source}', snapshot_id := '{snapshot}', variable := 'temperature_2m', "
             "init_time := TIMESTAMPTZ '2025-01-01 00:00:00+00', lead_hours := 4, region_crs := 'grid_lonlat', "
-            f"regions := list_transform(range(20), lambda i: struct_pack(id := i::VARCHAR || repeat('x', 10000), wkb := from_hex('{box.hex()}'))))"
+            f"regions := list_transform(range(40), lambda i: struct_pack(id := i::VARCHAR || repeat('x', 20000), wkb := from_hex('{box.hex()}'))))"
         )
         server.reset_logs()
         try:

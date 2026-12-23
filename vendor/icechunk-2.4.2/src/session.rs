@@ -1402,6 +1402,71 @@ impl Session {
         }
     }
 
+    /// Resolve multiple chunk references for one array in a single node lookup
+    /// and concurrent manifest fetches.
+    #[instrument(skip(self, coords))]
+    pub async fn get_chunk_refs_batch(
+        &self,
+        path: &Path,
+        coords: &[ChunkIndices],
+    ) -> SessionResult<Vec<Option<ChunkPayload>>> {
+        let node = self.get_node(path).await?;
+        let NodeData::Array { shape, manifests, .. } = node.node_data else {
+            return Err(SessionError::capture(SessionErrorKind::NotAnArray {
+                node: Box::new(node),
+                message: "getting chunk references".to_string(),
+            }));
+        };
+        let mut results: Vec<Option<ChunkPayload>> = vec![None; coords.len()];
+        if coords.is_empty() {
+            return Ok(results);
+        }
+        let mut by_manifest: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (pos, coord) in coords.iter().enumerate() {
+            if !shape.valid_chunk_coord(coord) {
+                continue;
+            }
+            if let Some(session_chunk) = self.change_set().get_chunk_ref(&node.id, coord) {
+                results[pos] = session_chunk.clone();
+                continue;
+            }
+            if let Some((manifest_idx, _)) =
+                find_coord(manifests.iter().map(|m| &m.extents), coord)
+            {
+                by_manifest.entry(manifest_idx).or_default().push(pos);
+            }
+        }
+        if by_manifest.is_empty() {
+            return Ok(results);
+        }
+        let array = array_label(path);
+        let manifest_ids: Vec<(usize, ManifestId)> = by_manifest
+            .keys()
+            .map(|&idx| (idx, manifests[idx].object_id.clone()))
+            .collect();
+        let fetched = futures::future::try_join_all(manifest_ids.into_iter().map(
+            |(idx, manifest_id)| async move {
+                let manifest = self.fetch_manifest(array, &manifest_id).await?;
+                Ok::<_, SessionError>((idx, manifest))
+            },
+        ))
+        .await?;
+        for (manifest_idx, manifest) in fetched {
+            for pos in &by_manifest[&manifest_idx] {
+                match manifest.get_chunk_payload(&node.id, &coords[*pos]) {
+                    Ok(payload) => results[*pos] = Some(payload.clone()),
+                    Err(IcechunkFormatError {
+                        kind: IcechunkFormatErrorKind::ChunkCoordinatesNotFound { .. },
+                        ..
+                    }) => {}
+                    Err(err) => return Err(err.inject()),
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// Returns a function that can be used to asynchronously write chunk bytes to object store
     ///
     /// The reason to use this design, instead of simple pass the [`Bytes`] is to avoid holding a

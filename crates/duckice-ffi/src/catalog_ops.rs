@@ -141,7 +141,7 @@ fn push_varchar(
     let validity = validity(&valid);
     columns.push(Column {
         kind: COLUMN_VARCHAR,
-        reserved: 0,
+        flags: 0,
         count: n,
         validity: if all_valid {
             std::ptr::null()
@@ -176,7 +176,7 @@ fn push_varchar_list(
     }
     let child = Box::new(Column {
         kind: COLUMN_VARCHAR,
-        reserved: 0,
+        flags: 0,
         count: (child_offsets.len() - 1) as u64,
         validity: std::ptr::null(),
         data: child_data.as_ptr(),
@@ -186,7 +186,7 @@ fn push_varchar_list(
     });
     columns.push(Column {
         kind: COLUMN_VARCHAR_LIST,
-        reserved: 0,
+        flags: 0,
         count: n,
         validity: std::ptr::null(),
         data: std::ptr::null(),

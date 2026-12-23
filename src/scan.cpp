@@ -174,6 +174,9 @@ T *WritableFlatData(Vector &target) {
 }
 
 void CopyValidity(const ColumnView &view, Vector &target, idx_t start, idx_t count) {
+	if (!view.validity) {
+		return;
+	}
 	for (idx_t i = 0; i < count; i++) {
 		if (!view.IsValid(start + i)) {
 			FlatVector::SetNull(target, i, true);
@@ -183,10 +186,10 @@ void CopyValidity(const ColumnView &view, Vector &target, idx_t start, idx_t cou
 
 template <class T>
 void CopyPrimitive(const ColumnView &view, Vector &target, idx_t start, idx_t count) {
-	auto out = WritableFlatData<T>(target);
-	const T *in = view.TypedData<T>();
-	for (idx_t i = 0; i < count; i++) {
-		out[i] = in[start + i];
+	if (count > 0) {
+		auto out = WritableFlatData<T>(target);
+		const T *in = view.TypedData<T>();
+		std::memcpy(out, in + start, count * sizeof(T));
 	}
 	CopyValidity(view, target, start, count);
 }
@@ -264,7 +267,57 @@ void CopyVarcharList(const ColumnView &view, Vector &target, idx_t start, idx_t 
 	CopyValidity(view, target, start, count);
 }
 
+void ReferenceConstantValue(Vector &target, const Value &value, idx_t count) {
+#ifdef DUCKICE_DUCKDB_V2
+	target.Reference(value, count_t(count));
+#else
+	(void)count;
+	target.Reference(value);
+#endif
+}
+
+void CopyConstantColumn(const ColumnView &view, Vector &target, idx_t count) {
+	if (!view.IsValid(0)) {
+		ReferenceConstantValue(target, Value(target.GetType()), count);
+		return;
+	}
+	switch (view.column->kind) {
+	case DUCKICE_COLUMN_BIGINT:
+		ReferenceConstantValue(target, Value::BIGINT(view.TypedData<int64_t>()[0]), count);
+		break;
+	case DUCKICE_COLUMN_TIMESTAMPTZ:
+		ReferenceConstantValue(target, Value::TIMESTAMPTZ(timestamp_tz_t(view.TypedData<int64_t>()[0])), count);
+		break;
+	case DUCKICE_COLUMN_DOUBLE:
+		ReferenceConstantValue(target, Value::DOUBLE(view.TypedData<double>()[0]), count);
+		break;
+	case DUCKICE_COLUMN_FLOAT:
+		ReferenceConstantValue(target, Value::FLOAT(view.TypedData<float>()[0]), count);
+		break;
+	case DUCKICE_COLUMN_VARCHAR: {
+		uint64_t begin = view.offsets[0];
+		uint64_t end = view.offsets[1];
+		if (end < begin) {
+			throw InternalException("DuckIce: malformed constant VARCHAR offsets in batch");
+		}
+		std::string value;
+		if (end > begin) {
+			const char *bytes = reinterpret_cast<const char *>(view.data);
+			value.assign(bytes + begin, NumericCast<size_t>(end - begin));
+		}
+		ReferenceConstantValue(target, Value(std::move(value)), count);
+		break;
+	}
+	default:
+		throw InternalException("DuckIce: unsupported constant column kind in batch");
+	}
+}
+
 void CopyColumn(const ColumnView &view, Vector &target, idx_t start, idx_t count) {
+	if (view.column->flags & DUCKICE_COLUMN_FLAG_CONSTANT) {
+		CopyConstantColumn(view, target, count);
+		return;
+	}
 	switch (view.column->kind) {
 	case DUCKICE_COLUMN_BIGINT:
 		CopyPrimitive<int64_t>(view, target, start, count);

@@ -183,7 +183,7 @@ where
     shape: GridShape,
     chunk_shape: GridShape,
     statistical_layer: Option<(crate::statistic::Layer, u64)>,
-    layer_sizes: Vec<u64>,
+    layer_sources: Vec<crate::statistic::LayerSource>,
     decode_scratch_bytes: u64,
     spatial_points: Arc<[PointSlot]>,
     blocks: BlockPlan,
@@ -403,6 +403,8 @@ where
     window_leads: usize,
     max_decode_work_bytes: u64,
     projected_buffer_bytes: u64,
+    session: Option<Arc<icechunk::session::Session>>,
+    transport_execution: Option<crate::transport::ExecutionContext>,
 }
 
 impl<S> MultiReader<S>
@@ -622,7 +624,6 @@ where
                 .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?;
             ResultLayout {
                 row_count: window_rows,
-                lead_count: window_lead_count,
                 repo_uri: &repo_uri,
                 snapshot_id: &snapshot_id,
                 region_ids,
@@ -650,7 +651,9 @@ where
         } else {
             check_decode_budget(full_result_bytes, max_decode_work_bytes)?
         };
-        for data in data_arrays {
+        let mut var_shapes = Vec::with_capacity(variable_count);
+        let mut resolve_set = tokio::task::JoinSet::new();
+        for (idx, data) in data_arrays.into_iter().enumerate() {
             // A selected statistic is constant throughout a scan. The planner only
             // needs the other four axes, with physical indices kept unchanged.
             let shape = match data.array.shape() {
@@ -661,28 +664,49 @@ where
             let outer = chunk_shape_of(&data)?;
             let statistical_layer = data.layer.zip(statistic_index);
             if let Some((_, index)) = statistical_layer {
-                // Validate every lead's manifest size before reading any payload.
-                let layer_sizes = crate::statistic::layer_sizes(
-                    &data.array,
-                    outer,
-                    init_match.index as u64,
-                    index,
-                    &lead_indices,
-                )
-                .await?;
+                let session = repo.session();
+                let is_wn3 = repo.is_wn3();
+                let name = data.name.clone();
+                let init_index = init_match.index as u64;
+                let leads = lead_indices.clone();
+                resolve_set.spawn(async move {
+                    let sources = crate::statistic::resolve_layers(
+                        session.as_ref(),
+                        is_wn3,
+                        &name,
+                        outer,
+                        init_index,
+                        index,
+                        &leads,
+                    )
+                    .await?;
+                    Ok::<_, ReaderError>((idx, sources))
+                });
+            }
+            var_shapes.push((data, shape, outer, statistical_layer));
+        }
+        let mut resolved_sources: Vec<Option<Vec<crate::statistic::LayerSource>>> =
+            (0..variable_count).map(|_| None).collect();
+        while let Some(joined) = resolve_set.join_next().await {
+            let (idx, sources) = joined.map_err(|e| {
+                ReaderError::Session(SessionError::Transport(redact(&format!(
+                    "resolving statistical layer manifest failed: {e}"
+                ))))
+            })??;
+            resolved_sources[idx] = Some(sources);
+        }
+        for ((data, shape, outer, statistical_layer), layer_sources) in
+            var_shapes.into_iter().zip(resolved_sources)
+        {
+            if let Some(layer_sources) = layer_sources {
                 let decode_scratch_bytes = if row_count == 0 {
                     0
                 } else {
                     crate::statistic::decode_scratch_bytes(outer, spatial.points.len())?
                 };
-                let largest = layer_sizes.iter().copied().max().unwrap_or(0);
-                let decode_work_bytes = if row_count == 0 {
-                    0
-                } else {
-                    largest
-                        .checked_add(decode_scratch_bytes)
-                        .ok_or_else(|| ReaderError::Budget("decoder buffer size overflow".into()))?
-                };
+                // Streaming Zstd holds only `decode_scratch_bytes` (3.5 MiB +
+                // selected point output), not the full compressed layer.
+                let decode_work_bytes = decode_scratch_bytes;
                 max_decode_work_bytes = max_decode_work_bytes.max(decode_work_bytes);
                 if !stream_statistical {
                     projected_buffer_bytes =
@@ -719,7 +743,7 @@ where
                     shape,
                     chunk_shape: outer,
                     statistical_layer,
-                    layer_sizes,
+                    layer_sources,
                     decode_scratch_bytes,
                     spatial_points,
                     blocks: BlockPlan {
@@ -766,7 +790,7 @@ where
                     shape,
                     chunk_shape,
                     statistical_layer: None,
-                    layer_sizes: Vec::new(),
+                    layer_sources: Vec::new(),
                     decode_scratch_bytes: 0,
                     spatial_points: Arc::from([]),
                     blocks,
@@ -797,6 +821,8 @@ where
             window_leads,
             max_decode_work_bytes,
             projected_buffer_bytes,
+            session: Some(repo.session()),
+            transport_execution: Some(repo.execution().clone()),
         })
     }
 
@@ -851,7 +877,6 @@ where
             .ok_or_else(|| ReaderError::Budget("row count overflow".into()))?;
         ResultLayout {
             row_count: window_rows,
-            lead_count: window_lead_count,
             repo_uri: &self.repo_uri,
             snapshot_id: &self.snapshot_id,
             region_ids: &self.region_ids,
@@ -1125,7 +1150,6 @@ pub struct GridAxes {
 
 struct ResultLayout<'a> {
     row_count: usize,
-    lead_count: usize,
     repo_uri: &'a str,
     snapshot_id: &'a str,
     region_ids: &'a [String],
@@ -1188,36 +1212,40 @@ impl ResultLayout<'_> {
         if self.row_count == 0 {
             return Ok(fixed_bytes);
         }
-        // Retain the per-row allowance for coordinates, batch encoding and
-        // repeated string columns, and add the exact size of every value column.
-        let row_text_bytes = header_bytes
-            .checked_add(if variable_count == 1 {
-                variable_bytes
-            } else {
-                0
-            })
+        // Constant columns (`repo_uri`, `snapshot_id`, `variable`, `units`,
+        // `init_time`) are emitted once per batch via DuckDB ConstantVector,
+        // so only per-row numeric columns and bounded batch staging scale here.
+        let attributed = !entities.is_empty();
+        let row_bytes = 32u64 + if attributed { 4 } else { 0 };
+        let columnar_bytes = (self.row_count as u64)
+            .checked_mul(row_bytes)
             .ok_or_else(overflow)?;
-        let requested_coord_bytes = if self.points.is_empty() { 0 } else { 16 };
-        let base_bytes = row_text_bytes
-            .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(128 + requested_coord_bytes))
-            .and_then(|bytes| bytes.checked_mul(self.row_count as u64))
-            .ok_or_else(overflow)?;
-        let entity_bytes = entities
+        let staged_rows = (self.row_count as u64)
+            .min((crate::runtime::MAX_BUFFERED_BATCHES as u64) * 4096);
+        let requested_coord_bytes = if self.points.is_empty() { 0u64 } else { 16 };
+        let max_entity_id_len = entities
             .iter()
-            .try_fold(0u64, |bytes, &entity| {
-                let id = if self.points.is_empty() {
-                    &self.region_ids[entity as usize]
+            .map(|&entity| {
+                if self.points.is_empty() {
+                    text_bytes(&self.region_ids[entity as usize])
                 } else {
-                    &self.points[entity as usize].id
-                };
-                bytes.checked_add(text_bytes(id).checked_mul(3)?)
+                    text_bytes(&self.points[entity as usize].id)
+                }
             })
-            .and_then(|bytes| bytes.checked_mul(self.lead_count as u64))
+            .max()
+            .unwrap_or(0);
+        let entity_staging_per_row = if attributed {
+            8u64.checked_add(max_entity_id_len).ok_or_else(overflow)?
+        } else {
+            0
+        };
+        let batch_staging_bytes = requested_coord_bytes
+            .checked_add(entity_staging_per_row)
+            .and_then(|per_row| per_row.checked_mul(staged_rows))
             .ok_or_else(overflow)?;
         fixed_bytes
-            .checked_add(base_bytes)
-            .and_then(|bytes| bytes.checked_add(entity_bytes))
+            .checked_add(columnar_bytes)
+            .and_then(|bytes| bytes.checked_add(batch_staging_bytes))
             .and_then(|bytes| bytes.checked_add(value_bytes))
             .and_then(|bytes| bytes.checked_add(4096))
             .ok_or_else(overflow)
@@ -1512,7 +1540,6 @@ mod tests {
         }];
         let layout = ResultLayout {
             row_count: 9,
-            lead_count: 9,
             repo_uri: "repo",
             snapshot_id: "snapshot",
             region_ids: &[],
@@ -1540,7 +1567,8 @@ mod tests {
         let larger = longer_layout
             .estimate([("", None); 9].into_iter(), &[0])
             .unwrap();
-        assert_eq!(larger - wide, 2 * (9 * 3 + 2));
+        // Growing station id by 2 B adds 2 * staged_rows (9) + 2 * entity_metadata (2).
+        assert_eq!(larger - wide, 2 * (9 + 2));
         let decode_bytes = MAX_DECODE_BUFFER_BYTES - wide;
         assert_eq!(
             check_decode_budget(wide, decode_bytes),
@@ -1550,6 +1578,33 @@ mod tests {
             check_decode_budget(larger, decode_bytes),
             Err(ReaderError::Budget(_))
         ));
+    }
+
+    #[test]
+    fn wn3_005_regions10_1lead_budget_stays_under_25_mib() {
+        const MIB: u64 = 1024 * 1024;
+        let region_ids: Vec<String> = (0..10).map(|i| format!("region_{i}")).collect();
+        let row_count = 262_144usize;
+        let entities: Vec<u32> = (0..row_count).map(|i| (i % 10) as u32).collect();
+        let layout = ResultLayout {
+            row_count,
+            repo_uri: "https://google-weathernext3.r2.dynamical.org/google-weathernext3-forecast-15-day-0-05-degree-virtual/v0.2.0.icechunk",
+            snapshot_id: "0123456789ABCDEFGHJK",
+            region_ids: &region_ids,
+            points: &[],
+        };
+        let result_bytes = layout
+            .estimate([("2m_temperature", Some("K"))].into_iter(), &entities)
+            .unwrap();
+        let scratch = crate::statistic::decode_scratch_bytes(
+            GridShape::new(1, 1, 3601, 7200),
+            row_count,
+        )
+        .unwrap();
+        assert!(
+            result_bytes + scratch <= 25 * MIB,
+            "expected <= 25 MiB, got result={result_bytes} scratch={scratch}"
+        );
     }
 
     #[tokio::test]
@@ -1620,7 +1675,7 @@ mod tests {
             .await
             .unwrap();
         let mut expected_bytes = 0u64;
-        let mut sizes = Vec::new();
+        let mut sources = Vec::new();
         for (lead, pair) in [(0u64, [2.0f32, 6.0f32]), (1u64, [f32::NAN, 10.0f32])] {
             let mut raw = Vec::with_capacity(8);
             for v in pair {
@@ -1628,17 +1683,15 @@ mod tests {
             }
             let compressed = zstd::bulk::compress(&raw, 3).unwrap();
             expected_bytes += compressed.len() as u64;
-            sizes.push(compressed.len() as u64);
-            store
-                .set(
-                    &StoreKey::new(format!("wind/c/0/0/{lead}/0/0")).unwrap(),
-                    compressed.into(),
-                )
-                .await
-                .unwrap();
+            let key = StoreKey::new(format!("wind/c/0/0/{lead}/0/0")).unwrap();
+            sources.push(crate::statistic::LayerSource::StoreFallback {
+                key: key.clone(),
+                length: compressed.len() as u64,
+            });
+            store.set(&key, compressed.into()).await.unwrap();
         }
         // Lead 2 intentionally omitted to exercise missing-chunk fill path.
-        sizes.push(0);
+        sources.push(crate::statistic::LayerSource::Missing);
 
         let wrapped = Arc::new(BarrierStore {
             inner: Arc::clone(&store),
@@ -1692,7 +1745,7 @@ mod tests {
                 shape,
                 chunk_shape: outer,
                 statistical_layer: Some((layer, 0)),
-                layer_sizes: sizes,
+                layer_sources: sources,
                 decode_scratch_bytes: scratch,
                 spatial_points,
                 blocks: BlockPlan {
@@ -1731,6 +1784,8 @@ mod tests {
             window_leads: 2,
             max_decode_work_bytes: scratch,
             projected_buffer_bytes: scratch,
+            session: None,
+            transport_execution: None,
         };
         let runtime = crate::runtime::DatabaseRuntime::new().unwrap();
         let execution = runtime.begin_execution().unwrap();

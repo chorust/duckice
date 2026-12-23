@@ -17,10 +17,11 @@ use duckice_core::request::{preflight_points, OutputKind, VariableList};
 use duckice_core::runtime::RuntimeError;
 
 use crate::abi::{
-    Batch, Column, CopiedRequest, COLUMN_BIGINT, COLUMN_DOUBLE, COLUMN_FLOAT, COLUMN_TIMESTAMPTZ,
-    COLUMN_VARCHAR, ERROR_CATALOG, ERROR_INTERNAL, ERROR_REGION_INPUT, ERROR_RESOURCE,
-    ERROR_SELECTION, ERROR_SNAPSHOT, ERROR_SOURCE, FLAG_COLLECTION_ID, FLAG_EXPLICIT_SNAPSHOT,
-    FLAG_MATCH_NEAREST, FLAG_WIDE_VARIABLES, OP_BBOX, OP_POINT, OP_POINTS, OP_REGIONS,
+    Batch, Column, CopiedRequest, COLUMN_BIGINT, COLUMN_DOUBLE, COLUMN_FLAG_CONSTANT, COLUMN_FLOAT,
+    COLUMN_TIMESTAMPTZ, COLUMN_VARCHAR, ERROR_CATALOG, ERROR_INTERNAL, ERROR_REGION_INPUT,
+    ERROR_RESOURCE, ERROR_SELECTION, ERROR_SNAPSHOT, ERROR_SOURCE, FLAG_COLLECTION_ID,
+    FLAG_EXPLICIT_SNAPSHOT, FLAG_MATCH_NEAREST, FLAG_WIDE_VARIABLES, OP_BBOX, OP_POINT, OP_POINTS,
+    OP_REGIONS,
 };
 use crate::catalog_ops::{encode_varchar_column, resolve_unique_collection};
 use crate::execution::{start_with_producer, BatchInput, ScanError, ScanInner};
@@ -51,10 +52,10 @@ fn non_null_varchar_column(values: &[&str]) -> (Vec<u8>, Vec<u64>) {
     encode_varchar_column(&opts)
 }
 
-fn varchar_col(count: u64, data: &(Vec<u8>, Vec<u64>), validity: *const u8) -> Column {
+fn varchar_col(count: u64, flags: u32, data: &(Vec<u8>, Vec<u64>), validity: *const u8) -> Column {
     Column {
         kind: COLUMN_VARCHAR,
-        reserved: 0,
+        flags,
         count,
         validity,
         data: if data.0.is_empty() {
@@ -68,14 +69,19 @@ fn varchar_col(count: u64, data: &(Vec<u8>, Vec<u64>), validity: *const u8) -> C
     }
 }
 
-fn fixed_col<T>(kind: u32, count: u64, ptr: *const T, validity: *const u8) -> Column {
+fn fixed_col<T>(kind: u32, count: u64, flags: u32, ptr: *const T, validity: *const u8) -> Column {
+    let physical = if flags & COLUMN_FLAG_CONSTANT != 0 {
+        1
+    } else {
+        count
+    };
     Column {
         kind,
-        reserved: 0,
+        flags,
         count,
         validity,
         data: ptr as *const u8,
-        data_bytes: count * std::mem::size_of::<T>() as u64,
+        data_bytes: physical * std::mem::size_of::<T>() as u64,
         offsets: std::ptr::null(),
         child: std::ptr::null(),
     }
@@ -135,9 +141,9 @@ fn columnar_batch(
     let n = len as u64;
     let byte_start = start / 8;
 
-    let repo = non_null_varchar_column(&vec![result.repo_uri.as_str(); len]);
-    let snap = non_null_varchar_column(&vec![result.snapshot_id.as_str(); len]);
-    let init = vec![result.init_micros; len];
+    let repo = non_null_varchar_column(&[result.repo_uri.as_str()]);
+    let snap = non_null_varchar_column(&[result.snapshot_id.as_str()]);
+    let init = vec![result.init_micros];
 
     // SAFETY: `start < end <= result.row_count` ensures all slices are in bounds.
     let lead_ptr = unsafe { result.lead_time_sec.as_ptr().add(start) };
@@ -153,46 +159,53 @@ fn columnar_batch(
     let mut req_lon = Vec::new();
 
     let mut columns = Vec::with_capacity(14 + result.variables.len());
-    columns.push(varchar_col(n, &repo, std::ptr::null()));
-    columns.push(varchar_col(n, &snap, std::ptr::null()));
+    columns.push(varchar_col(n, COLUMN_FLAG_CONSTANT, &repo, std::ptr::null()));
+    columns.push(varchar_col(n, COLUMN_FLAG_CONSTANT, &snap, std::ptr::null()));
 
     let single = matches!(
         layout,
         OutputLayout::SinglePointOrBbox | OutputLayout::SingleRegions | OutputLayout::SinglePoints
     );
     if single {
-        var = non_null_varchar_column(&vec![result.variables[0].as_str(); len]);
+        var = non_null_varchar_column(&[result.variables[0].as_str()]);
         let unit_opt = result.units[0].as_deref();
         let units_validity_ptr = match unit_opt {
             Some(u) => {
-                units = non_null_varchar_column(&vec![u; len]);
+                units = non_null_varchar_column(&[u]);
                 std::ptr::null()
             }
             None => {
-                units = (Vec::new(), vec![0u64; len + 1]);
-                validity_units = vec![0u8; len.div_ceil(8)];
+                units = (Vec::new(), vec![0u64, 0u64]);
+                validity_units = vec![0u8];
                 validity_units.as_ptr()
             }
         };
-        columns.push(varchar_col(n, &var, std::ptr::null()));
-        columns.push(varchar_col(n, &units, units_validity_ptr));
+        columns.push(varchar_col(n, COLUMN_FLAG_CONSTANT, &var, std::ptr::null()));
+        columns.push(varchar_col(
+            n,
+            COLUMN_FLAG_CONSTANT,
+            &units,
+            units_validity_ptr,
+        ));
     }
 
     columns.push(fixed_col(
         COLUMN_TIMESTAMPTZ,
         n,
+        COLUMN_FLAG_CONSTANT,
         init.as_ptr(),
         std::ptr::null(),
     ));
-    columns.push(fixed_col(COLUMN_BIGINT, n, lead_ptr, std::ptr::null()));
+    columns.push(fixed_col(COLUMN_BIGINT, n, 0, lead_ptr, std::ptr::null()));
     columns.push(fixed_col(
         COLUMN_TIMESTAMPTZ,
         n,
+        0,
         valid_ptr,
         std::ptr::null(),
     ));
-    columns.push(fixed_col(COLUMN_DOUBLE, n, lat_ptr, std::ptr::null()));
-    columns.push(fixed_col(COLUMN_DOUBLE, n, lon_ptr, std::ptr::null()));
+    columns.push(fixed_col(COLUMN_DOUBLE, n, 0, lat_ptr, std::ptr::null()));
+    columns.push(fixed_col(COLUMN_DOUBLE, n, 0, lon_ptr, std::ptr::null()));
 
     let build_points = |req_lat: &mut Vec<f64>, req_lon: &mut Vec<f64>| -> (Vec<u8>, Vec<u64>) {
         let mut ids = Vec::with_capacity(len);
@@ -218,7 +231,7 @@ fn columnar_batch(
             // SAFETY: `start` is a multiple of 8 and `end <= result.row_count`.
             let val_ptr = unsafe { result.values[v].as_ptr().add(start) };
             let validity_ptr = unsafe { result.validities[v].as_ptr().add(byte_start) };
-            columns.push(fixed_col(COLUMN_FLOAT, n, val_ptr, validity_ptr));
+            columns.push(fixed_col(COLUMN_FLOAT, n, 0, val_ptr, validity_ptr));
         }
     };
 
@@ -227,21 +240,23 @@ fn columnar_batch(
         OutputLayout::SingleRegions => {
             push_var_cols(&mut columns);
             entity_id = build_regions();
-            columns.push(varchar_col(n, &entity_id, std::ptr::null()));
+            columns.push(varchar_col(n, 0, &entity_id, std::ptr::null()));
         }
         OutputLayout::SinglePoints => {
             push_var_cols(&mut columns);
             entity_id = build_points(&mut req_lat, &mut req_lon);
-            columns.push(varchar_col(n, &entity_id, std::ptr::null()));
+            columns.push(varchar_col(n, 0, &entity_id, std::ptr::null()));
             columns.push(fixed_col(
                 COLUMN_DOUBLE,
                 n,
+                0,
                 req_lat.as_ptr(),
                 std::ptr::null(),
             ));
             columns.push(fixed_col(
                 COLUMN_DOUBLE,
                 n,
+                0,
                 req_lon.as_ptr(),
                 std::ptr::null(),
             ));
@@ -249,21 +264,23 @@ fn columnar_batch(
         OutputLayout::WidePointOrBbox => push_var_cols(&mut columns),
         OutputLayout::WideRegions => {
             entity_id = build_regions();
-            columns.push(varchar_col(n, &entity_id, std::ptr::null()));
+            columns.push(varchar_col(n, 0, &entity_id, std::ptr::null()));
             push_var_cols(&mut columns);
         }
         OutputLayout::WidePoints => {
             entity_id = build_points(&mut req_lat, &mut req_lon);
-            columns.push(varchar_col(n, &entity_id, std::ptr::null()));
+            columns.push(varchar_col(n, 0, &entity_id, std::ptr::null()));
             columns.push(fixed_col(
                 COLUMN_DOUBLE,
                 n,
+                0,
                 req_lat.as_ptr(),
                 std::ptr::null(),
             ));
             columns.push(fixed_col(
                 COLUMN_DOUBLE,
                 n,
+                0,
                 req_lon.as_ptr(),
                 std::ptr::null(),
             ));
@@ -797,7 +814,13 @@ mod tests {
         ] {
             let layout = OutputLayout::from_request(op, false);
             let single = columnar_batch(Arc::clone(&single_result), 0, 10, layout);
-            assert_layout(&single, 10, &[&single_base[..], entity_columns].concat());
+            let single_cols = assert_layout(&single, 10, &[&single_base[..], entity_columns].concat());
+            for idx in [0usize, 1, 2, 3, 4] {
+                assert_eq!(single_cols[idx].flags, COLUMN_FLAG_CONSTANT);
+            }
+            assert_eq!(single_cols[0].data_bytes, single_result.repo_uri.len() as u64);
+            assert_eq!(single_cols[4].data_bytes, std::mem::size_of::<i64>() as u64);
+            assert_eq!(single_cols[5].flags, 0);
 
             let layout = OutputLayout::from_request(op, true);
             let wide = columnar_batch(Arc::clone(&result), 8, 10, layout);
@@ -811,6 +834,10 @@ mod tests {
                 ]
                 .concat(),
             );
+            for idx in [0usize, 1, 2] {
+                assert_eq!(columns[idx].flags, COLUMN_FLAG_CONSTANT);
+            }
+            assert_eq!(columns[3].flags, 0);
             let a = &columns[wide_base.len() + entity_columns.len()];
             let b = &columns[wide_base.len() + entity_columns.len() + 1];
             assert!(a.is_valid(0).unwrap());

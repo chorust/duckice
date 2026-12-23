@@ -8,8 +8,10 @@ use duckice_core::request::{
     MAX_POINTS, MAX_VARIABLES, PER_POINT_MAX_ID_BYTES, PER_SCAN_MAX_POINT_ID_BYTES,
 };
 
-pub(crate) const ABI_VERSION: u32 = 4;
+pub(crate) const ABI_VERSION: u32 = 5;
 pub(crate) const MAX_EXECUTION_TIMEOUT_SEC: u64 = 86_400;
+pub(crate) const MAX_META_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_STATISTICS: u64 = 64;
 pub(crate) const STATUS_OK: u32 = 0;
 pub(crate) const STATUS_PENDING: u32 = 1;
 pub(crate) const STATUS_BATCH: u32 = 2;
@@ -38,6 +40,9 @@ pub(crate) const FLAG_COLLECTION_ID: u32 = 1;
 pub(crate) const FLAG_EXPLICIT_SNAPSHOT: u32 = 2;
 pub(crate) const FLAG_MATCH_NEAREST: u32 = 4;
 pub(crate) const FLAG_WIDE_VARIABLES: u32 = 8;
+pub(crate) const FLAG_PROJECTED_VARS: u32 = 16;
+
+pub(crate) const COLUMN_FLAG_CONSTANT: u32 = 1;
 
 pub(crate) const ERROR_SOURCE: u32 = 1;
 pub(crate) const ERROR_CATALOG: u32 = 2;
@@ -140,6 +145,12 @@ pub(crate) struct Request {
     pub(crate) point_count: u64,
     pub(crate) statistic: Bytes,
     pub(crate) execution_timeout_sec: u64,
+    pub(crate) projected_var_mask: u64,
+    pub(crate) statistics: *const Bytes,
+    pub(crate) statistic_count: u64,
+    pub(crate) meta_cache_bytes: u64,
+    pub(crate) cache_dir: Bytes,
+    pub(crate) cache_max_bytes: u64,
 }
 
 impl Request {
@@ -156,8 +167,11 @@ impl Request {
                 actual: self.size,
             });
         }
-        let known_flags =
-            FLAG_COLLECTION_ID | FLAG_EXPLICIT_SNAPSHOT | FLAG_MATCH_NEAREST | FLAG_WIDE_VARIABLES;
+        let known_flags = FLAG_COLLECTION_ID
+            | FLAG_EXPLICIT_SNAPSHOT
+            | FLAG_MATCH_NEAREST
+            | FLAG_WIDE_VARIABLES
+            | FLAG_PROJECTED_VARS;
         if self.flags & !known_flags != 0 {
             return Err(AbiError::UnknownFlags(self.flags));
         }
@@ -234,6 +248,52 @@ impl Request {
                 "execution_timeout_sec exceeds the maximum of 86400 seconds",
             ));
         }
+        if self.flags & FLAG_PROJECTED_VARS != 0 {
+            if !is_read_op {
+                return Err(AbiError::UnknownFlags(self.flags));
+            }
+            let allowed_mask = if self.flags & FLAG_WIDE_VARIABLES != 0 {
+                if self.variable_count == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << self.variable_count) - 1
+                }
+            } else {
+                1u64
+            };
+            if self.projected_var_mask & !allowed_mask != 0 {
+                return Err(AbiError::InvalidVariables);
+            }
+        } else if self.projected_var_mask != 0 {
+            return Err(AbiError::InvalidVariables);
+        }
+        if self.statistic_count > 0 && self.statistics.is_null() {
+            return Err(AbiError::NullPointer("statistics"));
+        }
+        if self.statistic_count == 0 && !self.statistics.is_null() {
+            return Err(AbiError::InvalidStatistic);
+        }
+        if !is_read_op && (self.statistic_count != 0 || self.meta_cache_bytes != 0 || self.cache_dir.len != 0 || self.cache_max_bytes != 0) {
+            return Err(AbiError::InputLimit(
+                "projection, statistics, and cache options are only supported on read operations",
+            ));
+        }
+        if self.statistic_count > MAX_STATISTICS {
+            return Err(AbiError::InputLimit(
+                "statistics list exceeds the maximum of 64 entries",
+            ));
+        }
+        if self.statistic_count > 0 && self.statistic.len != 0 {
+            return Err(AbiError::InvalidStatistic);
+        }
+        if self.statistic_count > 0 {
+            return Err(AbiError::InvalidStatistic);
+        }
+        if self.meta_cache_bytes > MAX_META_CACHE_BYTES {
+            return Err(AbiError::InputLimit(
+                "meta_cache_bytes exceeds the maximum of 256 MiB",
+            ));
+        }
         Ok(())
     }
 
@@ -302,6 +362,7 @@ impl Request {
                 longitude: point.longitude,
             });
         }
+        let cache_dir = unsafe { self.cache_dir.copy_to_vec()? };
         Ok(CopiedRequest {
             op: self.op,
             flags: self.flags,
@@ -318,6 +379,11 @@ impl Request {
             points: copied_points,
             statistic,
             execution_timeout_sec: self.execution_timeout_sec,
+            projected_var_mask: (self.flags & FLAG_PROJECTED_VARS != 0)
+                .then_some(self.projected_var_mask),
+            meta_cache_bytes: self.meta_cache_bytes,
+            cache_dir,
+            cache_max_bytes: self.cache_max_bytes,
         })
     }
 }
@@ -352,13 +418,17 @@ pub(crate) struct CopiedRequest {
     pub(crate) points: Vec<CopiedPoint>,
     pub(crate) statistic: Option<String>,
     pub(crate) execution_timeout_sec: u64,
+    pub(crate) projected_var_mask: Option<u64>,
+    pub(crate) meta_cache_bytes: u64,
+    pub(crate) cache_dir: Vec<u8>,
+    pub(crate) cache_max_bytes: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Column {
     pub(crate) kind: u32,
-    pub(crate) reserved: u32,
+    pub(crate) flags: u32,
     pub(crate) count: u64,
     pub(crate) validity: *const u8,
     pub(crate) data: *const u8,
@@ -373,10 +443,12 @@ impl Column {
     /// # Safety
     /// `offsets`, `child`, and non-null data pointers must reference valid memory.
     pub(crate) unsafe fn validate(&self) -> Result<(), AbiError> {
-        if self.reserved != 0 {
-            return Err(AbiError::NonZeroReserved);
+        if self.flags & !COLUMN_FLAG_CONSTANT != 0 {
+            return Err(AbiError::InvalidColumnFlags(self.flags));
         }
-        let count = usize::try_from(self.count).map_err(|_| AbiError::LengthOverflow)?;
+        let is_constant = self.flags & COLUMN_FLAG_CONSTANT != 0;
+        let logical_count = usize::try_from(self.count).map_err(|_| AbiError::LengthOverflow)?;
+        let physical_count = if is_constant { 1usize } else { logical_count };
         match self.kind {
             COLUMN_BIGINT | COLUMN_TIMESTAMPTZ | COLUMN_DOUBLE | COLUMN_FLOAT => {
                 let width: u64 = match self.kind {
@@ -384,8 +456,7 @@ impl Column {
                     COLUMN_FLOAT => 4,
                     _ => unreachable!(),
                 };
-                let expected = self
-                    .count
+                let expected = (physical_count as u64)
                     .checked_mul(width)
                     .ok_or(AbiError::LengthOverflow)?;
                 if self.data_bytes != expected {
@@ -394,7 +465,7 @@ impl Column {
                         actual: self.data_bytes,
                     });
                 }
-                if count > 0 && self.data.is_null() {
+                if physical_count > 0 && self.data.is_null() {
                     return Err(AbiError::NullPointer("column data"));
                 }
                 if !self.offsets.is_null() || !self.child.is_null() {
@@ -402,7 +473,7 @@ impl Column {
                 }
             }
             COLUMN_VARCHAR => {
-                if count > 0 && self.data.is_null() && self.data_bytes > 0 {
+                if physical_count > 0 && self.data.is_null() && self.data_bytes > 0 {
                     return Err(AbiError::NullPointer("varchar data"));
                 }
                 if self.offsets.is_null() {
@@ -411,23 +482,30 @@ impl Column {
                 if !self.child.is_null() {
                     return Err(AbiError::UnexpectedNestedData);
                 }
-                let offsets_len = count.checked_add(1).ok_or(AbiError::LengthOverflow)?;
-                // SAFETY: The caller guarantees offsets points to count + 1 readable u64 values.
+                let offsets_len = physical_count
+                    .checked_add(1)
+                    .ok_or(AbiError::LengthOverflow)?;
+                // SAFETY: The caller guarantees offsets points to physical_count + 1 readable u64 values.
                 let offsets = unsafe { slice::from_raw_parts(self.offsets, offsets_len) };
                 validate_offsets(offsets, self.data_bytes)?;
             }
             COLUMN_VARCHAR_LIST => {
+                if is_constant {
+                    return Err(AbiError::InvalidColumnFlags(self.flags));
+                }
                 if !self.data.is_null() || self.data_bytes != 0 {
                     return Err(AbiError::UnexpectedNestedData);
                 }
                 if self.offsets.is_null() || self.child.is_null() {
                     return Err(AbiError::NullPointer("list offsets or child"));
                 }
-                let offsets_len = count.checked_add(1).ok_or(AbiError::LengthOverflow)?;
+                let offsets_len = logical_count
+                    .checked_add(1)
+                    .ok_or(AbiError::LengthOverflow)?;
                 // SAFETY: The caller guarantees offsets points to count + 1 readable u64 values.
                 let offsets = unsafe { slice::from_raw_parts(self.offsets, offsets_len) };
                 let child = unsafe { &*self.child };
-                if child.kind != COLUMN_VARCHAR {
+                if child.kind != COLUMN_VARCHAR || child.flags != 0 {
                     return Err(AbiError::InvalidChildKind(child.kind));
                 }
                 unsafe { child.validate()? };
@@ -446,10 +524,15 @@ impl Column {
         if self.validity.is_null() {
             return Ok(true);
         }
-        let index = usize::try_from(row / 8).map_err(|_| AbiError::LengthOverflow)?;
-        // SAFETY: The ABI contract allocates ceil(count / 8) bytes for validity.
+        let target = if self.flags & COLUMN_FLAG_CONSTANT != 0 {
+            0
+        } else {
+            row
+        };
+        let index = usize::try_from(target / 8).map_err(|_| AbiError::LengthOverflow)?;
+        // SAFETY: The ABI contract allocates ceil(physical_count / 8) bytes for validity.
         let byte = unsafe { *self.validity.add(index) };
-        Ok(byte & (1 << (row % 8)) != 0)
+        Ok(byte & (1 << (target % 8)) != 0)
     }
 }
 
@@ -532,7 +615,7 @@ pub(crate) enum AbiError {
     InvalidStatistic,
     InvalidVariables,
     InputLimit(&'static str),
-    NonZeroReserved,
+    InvalidColumnFlags(u32),
     DataLengthMismatch {
         expected: u64,
         actual: u64,
@@ -569,7 +652,7 @@ const _: () = {
     assert!(offset_of!(Point, id) == 0);
     assert!(offset_of!(Point, latitude) == 16);
     assert!(offset_of!(Point, longitude) == 24);
-    assert!(size_of::<Request>() == 208);
+    assert!(size_of::<Request>() == 264);
     assert!(align_of::<Request>() == 8);
     assert!(offset_of!(Request, variables) == 80);
     assert!(offset_of!(Request, init_us) == 96);
@@ -577,6 +660,12 @@ const _: () = {
     assert!(offset_of!(Request, points) == 168);
     assert!(offset_of!(Request, statistic) == 184);
     assert!(offset_of!(Request, execution_timeout_sec) == 200);
+    assert!(offset_of!(Request, projected_var_mask) == 208);
+    assert!(offset_of!(Request, statistics) == 216);
+    assert!(offset_of!(Request, statistic_count) == 224);
+    assert!(offset_of!(Request, meta_cache_bytes) == 232);
+    assert!(offset_of!(Request, cache_dir) == 240);
+    assert!(offset_of!(Request, cache_max_bytes) == 256);
     assert!(size_of::<Column>() == 56);
     assert!(align_of::<Column>() == 8);
     assert!(size_of::<Batch>() == 24);
@@ -619,6 +708,12 @@ mod tests {
             point_count: 0,
             statistic: empty_bytes(),
             execution_timeout_sec: 0,
+            projected_var_mask: 0,
+            statistics: ptr::null(),
+            statistic_count: 0,
+            meta_cache_bytes: 0,
+            cache_dir: empty_bytes(),
+            cache_max_bytes: 0,
         }
     }
 
@@ -754,7 +849,7 @@ mod tests {
         let good = [0, 1, 3];
         let column = Column {
             kind: COLUMN_VARCHAR,
-            reserved: 0,
+            flags: 0,
             count: 2,
             validity: ptr::null(),
             data: data.as_ptr(),
@@ -778,7 +873,7 @@ mod tests {
         let child_offsets = [0, 1];
         let child = Column {
             kind: COLUMN_VARCHAR,
-            reserved: 0,
+            flags: 0,
             count: 1,
             validity: ptr::null(),
             data: bytes.as_ptr(),
@@ -789,7 +884,7 @@ mod tests {
         let list_offsets = [0, 1, 1];
         let list = Column {
             kind: COLUMN_VARCHAR_LIST,
-            reserved: 0,
+            flags: 0,
             count: 2,
             validity: ptr::null(),
             data: ptr::null(),
@@ -807,11 +902,85 @@ mod tests {
     }
 
     #[test]
+    fn constant_columns_validate_single_physical_value_and_reject_lists() {
+        let text = b"repo";
+        let offsets = [0, 4];
+        let col = Column {
+            kind: COLUMN_VARCHAR,
+            flags: COLUMN_FLAG_CONSTANT,
+            count: 4096,
+            validity: ptr::null(),
+            data: text.as_ptr(),
+            data_bytes: 4,
+            offsets: offsets.as_ptr(),
+            child: ptr::null(),
+        };
+        unsafe { col.validate() }.unwrap();
+        assert!(col.is_valid(4095).unwrap());
+
+        let null_validity = [0u8];
+        let null_col = Column {
+            validity: null_validity.as_ptr(),
+            data: ptr::null(),
+            data_bytes: 0,
+            offsets: [0u64, 0u64].as_ptr(),
+            ..col
+        };
+        unsafe { null_col.validate() }.unwrap();
+        assert!(!null_col.is_valid(0).unwrap());
+        assert!(!null_col.is_valid(4095).unwrap());
+
+        let bad_flag = Column { flags: 2, ..col };
+        assert_eq!(
+            unsafe { bad_flag.validate() },
+            Err(AbiError::InvalidColumnFlags(2))
+        );
+
+        let list_col = Column {
+            kind: COLUMN_VARCHAR_LIST,
+            flags: COLUMN_FLAG_CONSTANT,
+            count: 4,
+            validity: ptr::null(),
+            data: ptr::null(),
+            data_bytes: 0,
+            offsets: [0u64, 0u64].as_ptr(),
+            child: &col,
+        };
+        assert_eq!(
+            unsafe { list_col.validate() },
+            Err(AbiError::InvalidColumnFlags(COLUMN_FLAG_CONSTANT))
+        );
+    }
+
+    #[test]
+    fn request_header_validates_abi_v5_tail_fields() {
+        let mut req = valid_request();
+        req.projected_var_mask = 1;
+        assert_eq!(req.validate_header(), Err(AbiError::InvalidVariables));
+        req.flags = FLAG_PROJECTED_VARS;
+        req.validate_header().unwrap();
+        req.projected_var_mask = 0; // count(*) on single-var
+        req.validate_header().unwrap();
+        req.projected_var_mask = 2; // out of range for single-var
+        assert_eq!(req.validate_header(), Err(AbiError::InvalidVariables));
+        req.projected_var_mask = 0;
+        req.statistic_count = 1;
+        assert_eq!(req.validate_header(), Err(AbiError::NullPointer("statistics")));
+        let s = [Bytes { ptr: b"mean".as_ptr(), len: 4 }];
+        req.statistics = s.as_ptr();
+        assert_eq!(req.validate_header(), Err(AbiError::InvalidStatistic));
+        req.statistics = ptr::null();
+        req.statistic_count = 0;
+        req.meta_cache_bytes = MAX_META_CACHE_BYTES + 1;
+        assert!(matches!(req.validate_header(), Err(AbiError::InputLimit(_))));
+    }
+
+    #[test]
     fn validity_uses_low_bit_first_and_checks_row_bounds() {
         let validity = [0b0000_0101];
         let column = Column {
             kind: COLUMN_BIGINT,
-            reserved: 0,
+            flags: 0,
             count: 3,
             validity: validity.as_ptr(),
             data: [0u8; 24].as_ptr(),

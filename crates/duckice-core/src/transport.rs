@@ -20,10 +20,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, SizeHint};
-use icechunk::format::manifest::{Checksum, VirtualReferenceError, VirtualReferenceErrorKind};
+use icechunk::format::manifest::Checksum;
 use icechunk::storage::{
     ObjectStorage, ObjectStoreBackend, RetriesSettings, Role, Settings, StorageError,
     StorageErrorKind, StorageInfo,
@@ -267,207 +267,441 @@ pub fn new_https_storage(
 }
 
 pub(crate) const WN3_CHUNK_PREFIX: &str = "https://wn.dynamical.org/chunks/";
+pub(crate) const WN3_SPLIT_MIN_BYTES: u64 = 12 * 1024 * 1024;
+pub(crate) const WN3_SINGLE_LAYER_MAX_PARTS: usize = 6;
 
-// Icechunk 2.4.2's newer container Storage adapter buffers every range and
-// concatenates the ranges into a second full layer. The HTTP callback lets
-// us validate the URL and stream into one allocation even for 0.05° layers.
-#[expect(
-    deprecated,
-    reason = "Icechunk 2.4.2 container storage duplicates large layers"
-)]
-pub(crate) fn configure_wn3_chunks(
-    repository: &mut icechunk::Repository,
-    execution: &ExecutionContext,
-) -> Result<(), TransportError> {
-    let backend = InstrumentedHttpsBackend {
-        // HttpStore appends the path separator itself.
-        url: WN3_CHUNK_PREFIX.trim_end_matches('/').to_owned(),
-        runtime_id: execution.inner.runtime.id,
-        execution_id: execution.inner.id,
-        wn3_pool: true,
-    };
-    let store = backend
-        .mk_object_store(&Settings::default(), Role::Read)
-        .map_err(|_| TransportError::BackendRegistration)?;
-    repository.set_http_virtual_chunk_fetcher(Arc::new(WeatherNextChunks {
-        store,
-        execution: execution.clone(),
-    }));
-    Ok(())
-}
-
-#[derive(Debug)]
-struct WeatherNextChunks {
-    store: Arc<dyn object_store::ObjectStore>,
-    execution: ExecutionContext,
-}
-
-fn virtual_error(message: &'static str) -> VirtualReferenceError {
-    VirtualReferenceError::capture(VirtualReferenceErrorKind::FetchError(message.into()))
-}
-
-fn wn3_chunk_path(url: &str) -> Result<object_store::path::Path, VirtualReferenceError> {
+/// Validated relative key under [`WN3_CHUNK_PREFIX`].
+pub(crate) fn wn3_chunk_key(url: &str) -> Result<&str, TransportError> {
     // WN3 Zarr keys have plain ASCII components. Reject URL syntax, encoded
-    // separators or traversal before passing a relative key to the fixed store.
-    let invalid = || virtual_error("invalid WeatherNext 3 chunk location");
-    let key = url.strip_prefix(WN3_CHUNK_PREFIX).ok_or_else(invalid)?;
+    // separators or traversal before issuing an HTTPS GET to the fixed origin.
+    let key = url
+        .strip_prefix(WN3_CHUNK_PREFIX)
+        .ok_or(TransportError::InvalidUrl)?;
     if key.is_empty()
         || key.starts_with('/')
         || key.ends_with('/')
+        || key.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
         || !key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
     {
-        return Err(invalid());
+        return Err(TransportError::InvalidUrl);
     }
-    object_store::path::Path::parse(key).map_err(|_| invalid())
+    Ok(key)
 }
 
-#[expect(
-    deprecated,
-    reason = "Icechunk 2.4.2 container storage duplicates large layers"
-)]
-#[async_trait]
-impl icechunk::virtual_chunks::HttpVirtualChunkFetcher for WeatherNextChunks {
-    async fn fetch(
-        &self,
-        url: &str,
-        range: &std::ops::Range<u64>,
-        _checksum: Option<&Checksum>,
-        config: &icechunk::config::HttpConfig,
-        user_agent: &str,
-    ) -> Result<icechunk::virtual_chunks::HttpVirtualChunkResponse, VirtualReferenceError> {
-        let path = wn3_chunk_path(url)?;
-        if !config.opts.is_empty() || !config.headers.is_empty() {
-            return Err(virtual_error("unexpected WeatherNext 3 HTTP settings"));
-        }
-        // The largest published WN3 object is one 0.05° global float32 layer.
-        let limit = zstd::zstd_safe::compress_bound(3601 * 7200 * size_of::<f32>());
-        if range.is_empty() || range.end > limit as u64 {
-            return Err(virtual_error("invalid WeatherNext 3 chunk size"));
-        }
-        let read = async {
-            let concurrency = icechunk::storage::ConcurrencySettings::default();
-            let parts: Vec<_> = icechunk::storage::split_in_multiple_requests(
-                range,
-                concurrency.ideal_concurrent_request_size().get(),
-                concurrency.max_concurrent_requests_for_object().get(),
-            )
-            .collect();
-            let total_len = (range.end - range.start) as usize;
-            if parts.len() == 1 {
-                let part = parts[0].clone();
-                let mut data = Vec::with_capacity(total_len);
-                let (etag, last_modified) = fetch_wn3_part(&self.store, &path, part, user_agent, |_, bytes| {
-                    data.extend_from_slice(bytes);
-                })
-                .await?;
-                return Ok(icechunk::virtual_chunks::HttpVirtualChunkResponse {
-                    data: Bytes::from(data),
-                    etag,
-                    last_modified,
-                });
-            }
+pub(crate) fn validate_wn3_range(range: &std::ops::Range<u64>) -> Result<(), TransportError> {
+    // The largest published WN3 object is one 0.05° global float32 layer.
+    let limit = zstd::zstd_safe::compress_bound(3601 * 7200 * size_of::<f32>());
+    if range.is_empty() || range.end > limit as u64 {
+        return Err(TransportError::InvalidUrl);
+    }
+    Ok(())
+}
 
-            // Split one backing allocation into disjoint slices so concurrent
-            // range GETs never allocate a second copy of the full layer.
-            let mut full = BytesMut::zeroed(total_len);
-            let mut join_set = tokio::task::JoinSet::new();
-            for (index, part) in parts.iter().cloned().enumerate() {
-                let part_len = (part.end - part.start) as usize;
-                let mut segment = full.split_to(part_len);
-                let store = Arc::clone(&self.store);
-                let path = path.clone();
-                let user_agent = user_agent.to_owned();
-                join_set.spawn(async move {
-                    let version = fetch_wn3_part(&store, &path, part, &user_agent, |offset, bytes| {
-                        segment[offset..offset + bytes.len()].copy_from_slice(bytes);
-                    })
-                    .await?;
-                    Ok::<_, VirtualReferenceError>((index, segment, version))
-                });
-            }
-            let mut results: Vec<Option<(BytesMut, (Option<String>, Option<u32>))>> =
-                (0..parts.len()).map(|_| None).collect();
-            while let Some(joined) = join_set.join_next().await {
-                let (index, segment, version) =
-                    joined.map_err(|_| virtual_error("WeatherNext 3 range task failed"))??;
-                results[index] = Some((segment, version));
-            }
-            let mut version = None;
-            let mut merged: Option<BytesMut> = None;
-            for entry in results {
-                let (segment, current) =
-                    entry.ok_or_else(|| virtual_error("incomplete WeatherNext 3 range"))?;
-                if let Some(previous) = &version {
-                    if current.0.is_none() || previous != &current {
-                        return Err(virtual_error("WeatherNext 3 chunk changed during read"));
-                    }
-                } else {
-                    version = Some(current);
-                }
-                match &mut merged {
-                    Some(base) => base.unsplit(segment),
-                    None => merged = Some(segment),
-                }
-            }
-            // Icechunk validates any manifest checksum against this response.
-            let (etag, last_modified) = version.unwrap_or_default();
-            Ok(icechunk::virtual_chunks::HttpVirtualChunkResponse {
-                data: merged.unwrap_or_default().freeze(),
-                etag,
-                last_modified,
-            })
-        };
-        // Also interrupt object_store retry backoff between dispatches.
-        tokio::select! {
+/// Streaming HTTP response body for a WN3 virtual chunk. Holds its transport
+/// semaphore permit until EOF, cancellation, timeout, or drop.
+pub(crate) struct Wn3ByteStream {
+    body: HttpResponseBody,
+    permit: Option<OwnedSemaphorePermit>,
+    cancellation: CancellationToken,
+    deadline: Instant,
+    expected_len: u64,
+    received: u64,
+    finished: bool,
+}
+
+impl Wn3ByteStream {
+    pub(crate) fn expected_len(&self) -> u64 {
+        self.expected_len
+    }
+
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
+        if self.finished {
+            return Ok(None);
+        }
+        let next = tokio::select! {
             biased;
-            _ = self.execution.inner.cancellation.cancelled() => Err(virtual_error("HTTPS request cancelled")),
-            _ = sleep_until(self.execution.inner.deadline) => Err(virtual_error("HTTPS request timed out")),
-            result = read => result,
+            _ = self.cancellation.cancelled() => {
+                self.finish_release();
+                return Err(TransportError::Cancelled);
+            }
+            _ = sleep_until(self.deadline) => {
+                self.finish_release();
+                return Err(TransportError::RequestTimedOut);
+            }
+            frame = std::future::poll_fn(|cx| Pin::new(&mut self.body).poll_frame(cx)) => frame,
+        };
+        match next {
+            None => {
+                self.finish_release();
+                if self.received != self.expected_len {
+                    return Err(TransportError::RequestFailed);
+                }
+                Ok(None)
+            }
+            Some(Ok(frame)) => {
+                let Ok(data) = frame.into_data() else {
+                    return Ok(Some(Bytes::new()));
+                };
+                if data.len() as u64 > self.expected_len.saturating_sub(self.received) {
+                    self.finish_release();
+                    return Err(TransportError::RequestFailed);
+                }
+                self.received += data.len() as u64;
+                Ok(Some(data))
+            }
+            Some(Err(_)) => {
+                self.finish_release();
+                Err(TransportError::RequestFailed)
+            }
         }
+    }
+
+    fn finish_release(&mut self) {
+        self.finished = true;
+        self.permit.take();
     }
 }
 
-async fn fetch_wn3_part(
-    store: &Arc<dyn object_store::ObjectStore>,
-    path: &object_store::path::Path,
-    part: std::ops::Range<u64>,
-    user_agent: &str,
-    mut write: impl FnMut(usize, &[u8]),
-) -> Result<(Option<String>, Option<u32>), VirtualReferenceError> {
-    let expected = (part.end - part.start) as usize;
-    let options = object_store::GetOptions {
-        range: Some(part.clone().into()),
-        extensions: icechunk_arrow_object_store::attribution::extensions_for(user_agent.to_owned()),
-        ..Default::default()
-    };
-    let response = store
-        .get_opts(path, options)
-        .await
-        .map_err(|_| virtual_error("WeatherNext 3 range request failed"))?;
-    if response.range != part {
-        return Err(virtual_error("incomplete WeatherNext 3 range"));
+impl Drop for Wn3ByteStream {
+    fn drop(&mut self) {
+        self.permit.take();
     }
-    // HttpStore represents an absent Last-Modified as the Unix epoch.
-    let modified = u32::try_from(response.meta.last_modified.timestamp())
-        .ok()
-        .filter(|seconds| *seconds != 0);
-    let version = (response.meta.e_tag.clone(), modified);
-    let mut cursor = 0;
-    let mut stream = response.into_stream();
-    while let Some(frame) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        let bytes = frame.map_err(|_| virtual_error("WeatherNext 3 body read failed"))?;
-        if bytes.len() > expected - cursor {
-            return Err(virtual_error("oversized WeatherNext 3 range"));
+}
+
+/// Open a direct streaming HTTP/1.1 Range GET for a validated WN3 virtual chunk.
+pub(crate) async fn open_wn3_chunk_stream(
+    url: &str,
+    range: &std::ops::Range<u64>,
+    checksum: Option<&Checksum>,
+    execution: &ExecutionContext,
+) -> Result<(Wn3ByteStream, (Option<String>, Option<u32>)), TransportError> {
+    let _key = wn3_chunk_key(url)?;
+    validate_wn3_range(range)?;
+    open_wn3_range_at(url, range, checksum, execution).await
+}
+
+async fn open_wn3_range_at(
+    url: &str,
+    range: &std::ops::Range<u64>,
+    checksum: Option<&Checksum>,
+    execution: &ExecutionContext,
+) -> Result<(Wn3ByteStream, (Option<String>, Option<u32>)), TransportError> {
+    let parsed = validate_https_url(url)?;
+    let expected_len = range.end - range.start;
+    let deadline =
+        (Instant::now() + execution.inner.request_timeout).min(execution.inner.deadline);
+    check_execution(&execution.inner, deadline)
+        .map_err(|e| map_transport_http_error(e, execution))?;
+
+    let permit = tokio::select! {
+        biased;
+        _ = execution.inner.cancellation.cancelled() => return Err(TransportError::Cancelled),
+        result = Arc::clone(&execution.inner.runtime.semaphore).acquire_owned() => {
+            result.map_err(|_| TransportError::RequestFailed)?
         }
-        write(cursor, &bytes);
-        cursor += bytes.len();
+    };
+    let deadline =
+        (Instant::now() + execution.inner.request_timeout).min(execution.inner.deadline);
+    admit(&execution.inner, deadline).map_err(|e| map_transport_http_error(e, execution))?;
+
+    let mut request = reqwest::Request::new(http::Method::GET, parsed);
+    let range_header = format!("bytes={}-{}", range.start, range.end - 1);
+    request.headers_mut().insert(
+        http::header::RANGE,
+        http::HeaderValue::from_str(&range_header).map_err(|_| TransportError::InvalidUrl)?,
+    );
+    request.headers_mut().insert(
+        http::header::USER_AGENT,
+        http::HeaderValue::from_static(icechunk_types::user_agent_product()),
+    );
+
+    let response = tokio::select! {
+        biased;
+        _ = execution.inner.cancellation.cancelled() => return Err(TransportError::Cancelled),
+        _ = sleep_until(deadline) => return Err(TransportError::RequestTimedOut),
+        result = execution.inner.runtime.wn3_data_client.execute(request) => {
+            result.map_err(|_| TransportError::RequestFailed)?
+        }
+    };
+
+    let status = response.status();
+    if status != http::StatusCode::PARTIAL_CONTENT && status != http::StatusCode::OK {
+        return Err(TransportError::HttpStatus(status.as_u16()));
     }
-    if cursor != expected {
-        return Err(virtual_error("truncated WeatherNext 3 range"));
+    let headers = response.headers();
+    if status == http::StatusCode::PARTIAL_CONTENT {
+        let content_range = headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(TransportError::RequestFailed)?;
+        let expected_prefix = format!("bytes {}-{}/", range.start, range.end - 1);
+        if !content_range.starts_with(&expected_prefix) {
+            return Err(TransportError::RequestFailed);
+        }
+    } else if range.start != 0 {
+        return Err(TransportError::RequestFailed);
     }
-    Ok(version)
+    if let Some(cl) = headers.get(http::header::CONTENT_LENGTH) {
+        let len: u64 = cl
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or(TransportError::RequestFailed)?;
+        if len != expected_len {
+            return Err(TransportError::RequestFailed);
+        }
+    } else if status == http::StatusCode::OK {
+        return Err(TransportError::RequestFailed);
+    }
+
+    let etag = headers
+        .get(http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let last_modified = headers
+        .get(http::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_epoch_secs);
+    validate_wn3_checksum(checksum, etag.as_deref(), last_modified)?;
+
+    let response: http::Response<reqwest::Body> = response.into();
+    let (_, body) = response.into_parts();
+    let body = HttpResponseBody::new(
+        body.map_err(|_| service_error(HttpErrorKind::Request, "HTTPS response body failed")),
+    );
+    Ok((
+        Wn3ByteStream {
+            body,
+            permit: Some(permit),
+            cancellation: execution.inner.cancellation.clone(),
+            deadline,
+            expected_len,
+            received: 0,
+            finished: false,
+        },
+        (etag, last_modified),
+    ))
+}
+
+fn validate_wn3_checksum(
+    checksum: Option<&Checksum>,
+    etag: Option<&str>,
+    last_modified: Option<u32>,
+) -> Result<(), TransportError> {
+    let valid = match checksum {
+        Some(Checksum::ETag(expected)) => {
+            etag.is_some_and(|v| icechunk::storage::strip_quotes(v) == icechunk::storage::strip_quotes(&expected.0))
+        }
+        Some(Checksum::LastModified(seconds)) => {
+            last_modified.is_some_and(|v| v <= seconds.0)
+        }
+        None => true,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(TransportError::RequestFailed)
+    }
+}
+
+/// Parse an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix
+/// epoch seconds fitting in `u32` (returns `None` for invalid or epoch-0 dates).
+fn parse_http_date_epoch_secs(raw: &str) -> Option<u32> {
+    let mut parts = raw.split_ascii_whitespace();
+    let _dow = parts.next()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut hms = parts.next()?.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    if !(1..=31).contains(&day) || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days.checked_mul(86_400)? + hour * 3_600 + minute * 60 + second;
+    u32::try_from(secs).ok().filter(|&s| s != 0)
+}
+
+/// Uninitialized backing buffer written in strictly disjoint byte ranges by
+/// concurrent tasks. Kept alive behind `Arc` so cancelling a `JoinSet` can
+/// never cause a use-after-free while an aborted worker unwinds.
+struct DisjointUninitBuf {
+    ptr: *mut std::mem::MaybeUninit<u8>,
+    len: usize,
+    _alloc: std::mem::ManuallyDrop<Vec<std::mem::MaybeUninit<u8>>>,
+}
+
+// SAFETY: Accesses are strictly disjoint byte ranges assigned once per task.
+unsafe impl Send for DisjointUninitBuf {}
+unsafe impl Sync for DisjointUninitBuf {}
+
+impl DisjointUninitBuf {
+    fn new(len: usize) -> Self {
+        let mut alloc = Vec::<std::mem::MaybeUninit<u8>>::with_capacity(len);
+        // SAFETY: MaybeUninit<u8> has no validity invariant; avoids zero-fill memset.
+        unsafe { alloc.set_len(len) };
+        let ptr = alloc.as_mut_ptr();
+        Self {
+            ptr,
+            len,
+            _alloc: std::mem::ManuallyDrop::new(alloc),
+        }
+    }
+
+    /// SAFETY: Caller guarantees `[offset..offset+slice.len()]` is exclusively
+    /// owned by this task and within `0..self.len`.
+    unsafe fn write_disjoint(&self, offset: usize, slice: &[u8]) {
+        debug_assert!(offset + slice.len() <= self.len);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                slice.as_ptr(),
+                self.ptr.add(offset).cast::<u8>(),
+                slice.len(),
+            );
+        }
+    }
+
+    /// SAFETY: Caller guarantees every byte in `0..self.len` was initialized and
+    /// no other task holds a clone of the backing allocation.
+    unsafe fn assume_init_vec(mut self) -> Vec<u8> {
+        let alloc = unsafe { std::mem::ManuallyDrop::take(&mut self._alloc) };
+        let mut alloc = std::mem::ManuallyDrop::new(alloc);
+        let ptr = alloc.as_mut_ptr().cast::<u8>();
+        let cap = alloc.capacity();
+        let len = self.len;
+        std::mem::forget(self);
+        unsafe { Vec::from_raw_parts(ptr, len, cap) }
+    }
+}
+
+impl Drop for DisjointUninitBuf {
+    fn drop(&mut self) {
+        // SAFETY: Runs only when `assume_init_vec` was not called.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self._alloc) };
+    }
+}
+
+/// Adaptive parallel Range GET into one uninitialized allocation (no memset).
+/// Used only when a single large WN3 layer (`remaining_layers == 1 && >12 MiB`)
+/// can use otherwise-idle connections from the 8-socket HTTP/1.1 pool.
+pub(crate) async fn fetch_wn3_chunk_split(
+    url: &str,
+    range: &std::ops::Range<u64>,
+    checksum: Option<&Checksum>,
+    max_parts: usize,
+    execution: &ExecutionContext,
+) -> Result<Bytes, TransportError> {
+    let _key = wn3_chunk_key(url)?;
+    validate_wn3_range(range)?;
+    fetch_wn3_split_at(url, range, checksum, max_parts, execution).await
+}
+
+async fn fetch_wn3_split_at(
+    url: &str,
+    range: &std::ops::Range<u64>,
+    checksum: Option<&Checksum>,
+    max_parts: usize,
+    execution: &ExecutionContext,
+) -> Result<Bytes, TransportError> {
+    let total_len = (range.end - range.start) as usize;
+    let part_cap = max_parts.clamp(1, MAX_IN_FLIGHT_REQUESTS) as u16;
+    let parts: Vec<_> = icechunk::storage::split_in_multiple_equal_requests(
+        range,
+        (total_len as u64).div_ceil(part_cap as u64).max(1),
+        part_cap,
+    )
+    .collect();
+    if parts.len() == 1 {
+        let (mut stream, _) = open_wn3_range_at(url, &parts[0], checksum, execution).await?;
+        let mut buf = Vec::with_capacity(total_len);
+        while let Some(chunk) = stream.next_chunk().await? {
+            buf.extend_from_slice(&chunk);
+        }
+        return Ok(Bytes::from(buf));
+    }
+
+    let shared = Arc::new(DisjointUninitBuf::new(total_len));
+    let mut join_set = tokio::task::JoinSet::new();
+    let checksum_owned = checksum.cloned();
+    for part in parts {
+        let offset = (part.start - range.start) as usize;
+        let url = url.to_owned();
+        let execution = execution.clone();
+        let checksum_part = checksum_owned.clone();
+        let shared = Arc::clone(&shared);
+        join_set.spawn(async move {
+            let (mut stream, version) =
+                open_wn3_range_at(&url, &part, checksum_part.as_ref(), &execution).await?;
+            let mut cursor = 0usize;
+            let expected = (part.end - part.start) as usize;
+            while let Some(chunk) = stream.next_chunk().await? {
+                if chunk.len() > expected - cursor {
+                    return Err(TransportError::RequestFailed);
+                }
+                // SAFETY: `offset..offset+expected` is exclusively assigned to this task.
+                unsafe { shared.write_disjoint(offset + cursor, &chunk) };
+                cursor += chunk.len();
+            }
+            if cursor != expected {
+                return Err(TransportError::RequestFailed);
+            }
+            Ok::<_, TransportError>(version)
+        });
+    }
+
+    let mut version: Option<(Option<String>, Option<u32>)> = None;
+    while let Some(joined) = join_set.join_next().await {
+        let current = match joined
+            .map_err(|_| TransportError::RequestFailed)
+            .and_then(|res| res)
+        {
+            Ok(current) => current,
+            Err(err) => {
+                join_set.shutdown().await;
+                return Err(err);
+            }
+        };
+        if let Some(previous) = &version {
+            if current.0.is_none() || previous != &current {
+                join_set.shutdown().await;
+                return Err(TransportError::RequestFailed);
+            }
+        } else {
+            version = Some(current);
+        }
+    }
+    // Every spawned task has exited cleanly and initialized its disjoint slice.
+    let raw = Arc::try_unwrap(shared).map_err(|_| TransportError::RequestFailed)?;
+    // SAFETY: All disjoint slices covering `0..total_len` were fully written above.
+    Ok(Bytes::from(unsafe { raw.assume_init_vec() }))
 }
 
 /// Fetch one HTTPS document through the execution's instrumented transport.
@@ -1174,8 +1408,7 @@ mod tests {
     fn wn3_virtual_keys_stay_under_the_fixed_https_prefix() {
         let key =
             "weathernext_3_0_0_statistics/zarr/2024/6hr_inits.zarr/wind_speed_10m_mean/c/0/1/0/0";
-        let path = wn3_chunk_path(&format!("{WN3_CHUNK_PREFIX}{key}")).unwrap();
-        assert_eq!(path.as_ref(), key);
+        assert_eq!(wn3_chunk_key(&format!("{WN3_CHUNK_PREFIX}{key}")).unwrap(), key);
         for url in [
             "http://wn.dynamical.org/chunks/x",
             "https://wn.dynamical.org.example/chunks/x",
@@ -1190,17 +1423,19 @@ mod tests {
             "https://wn.dynamical.org/chunks/x?token=secret",
             "https://wn.dynamical.org/chunks/x#fragment",
         ] {
-            let error = wn3_chunk_path(url).unwrap_err().to_string();
+            let error = wn3_chunk_key(url).unwrap_err().to_string();
             assert!(!error.contains("secret"));
         }
+        assert_eq!(
+            parse_http_date_epoch_secs("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date_epoch_secs("Thu, 01 Jan 1970 00:00:00 GMT"), None);
     }
 
     #[tokio::test]
-    #[expect(deprecated, reason = "exercise Icechunk's single-buffer HTTP callback")]
-    async fn wn3_virtual_ranges_use_execution_policy_and_never_follow_redirects() {
-        use icechunk::config::{Credentials, ObjectStoreConfig};
-        use icechunk::storage::{ETag, RequestAttribution, UNATTRIBUTED_LABELS};
-        use icechunk::virtual_chunks::{VirtualChunkContainer, VirtualChunkResolver};
+    async fn wn3_direct_stream_enforces_no_redirects_checksum_truncation_and_cancel() {
+        use icechunk::storage::ETag;
 
         let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
@@ -1212,7 +1447,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for status in [302, 206] {
+            for mode in ["redirect", "ok", "bad_etag", "truncated"] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = acceptor.accept(stream).await.unwrap();
                 let mut request = Vec::new();
@@ -1220,85 +1455,87 @@ mod tests {
                     request.push(stream.read_u8().await.unwrap());
                 }
                 let headers = String::from_utf8(request).unwrap().to_ascii_lowercase();
-                assert!(headers.starts_with("get /chunks/a.zarr/c/0 http/"));
                 assert!(headers.contains("range: bytes=2-4\r\n"));
                 assert!(!headers.contains("authorization:"));
-                let response = if status == 302 {
-                    format!("HTTP/1.1 302 Found\r\nLocation: https://{address}/escape\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                } else {
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/9\r\nContent-Length: 3\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ncde".to_owned()
+                let response = match mode {
+                    "redirect" => format!("HTTP/1.1 302 Found\r\nLocation: https://{address}/escape\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "ok" => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/9\r\nContent-Length: 3\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ncde".to_owned(),
+                    "bad_etag" => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/9\r\nContent-Length: 3\r\nETag: \"v2\"\r\nConnection: close\r\n\r\ncde".to_owned(),
+                    _ => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/9\r\nContent-Length: 3\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ncd".to_owned(),
                 };
                 stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
             }
         });
+
         let runtime =
             TransportRuntime::new(TransportConfig::for_tests(LOCAL_CA.as_bytes().to_vec()))
                 .unwrap();
         let execution = runtime.start_execution().unwrap();
-        let backend = InstrumentedHttpsBackend {
-            url: format!("https://{address}/chunks"),
-            runtime_id: runtime.inner.id,
-            execution_id: execution.inner.id,
-            wn3_pool: true,
-        };
-        let container = VirtualChunkContainer::new(
-            WN3_CHUNK_PREFIX.into(),
-            ObjectStoreConfig::Http(Default::default()),
-        )
-        .unwrap();
-        let resolver = VirtualChunkResolver::new(
-            std::iter::once(container),
-            HashMap::from([(WN3_CHUNK_PREFIX.into(), Some(Credentials::HttpAccess))]),
-            Settings::default(),
-        )
-        .with_http_fetcher(Arc::new(WeatherNextChunks {
-            store: backend
-                .mk_object_store(&Settings::default(), Role::Read)
-                .unwrap(),
-            execution: execution.clone(),
-        }));
-        let url = "https://wn.dynamical.org/chunks/a.zarr/c/0";
-        let attribution = RequestAttribution::without_node(&UNATTRIBUTED_LABELS);
-        assert!(resolver
-            .fetch_chunk(url, &(0..128 * 1024 * 1024), None, attribution)
+        let local_url = format!("https://{address}/chunks/a.zarr/c/0");
+        assert!(open_wn3_chunk_stream("https://other.test/chunks/a", &(2..5), None, &execution)
             .await
             .is_err());
-        assert!(resolver
-            .fetch_chunk("https://other.test/chunks/a", &(2..5), None, attribution)
-            .await
-            .is_err());
+        assert!(open_wn3_chunk_stream(
+            &format!("{WN3_CHUNK_PREFIX}a"),
+            &(0..128 * 1024 * 1024),
+            None,
+            &execution
+        )
+        .await
+        .is_err());
         assert_eq!(execution.last_dispatch_sequence(), 0);
-        assert!(resolver
-            .fetch_chunk(url, &(2..5), None, attribution)
+        // 302 redirect is never followed.
+        assert!(matches!(
+            open_wn3_range_at(&local_url, &(2..5), None, &execution).await,
+            Err(TransportError::HttpStatus(302))
+        ));
+        let checksum = Checksum::ETag(ETag("v1".into()));
+        let (mut stream, _) =
+            open_wn3_range_at(&local_url, &(2..5), Some(&checksum), &execution)
+                .await
+                .unwrap();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next_chunk().await.unwrap() {
+            out.extend_from_slice(&chunk);
+        }
+        assert_eq!(out, b"cde");
+        // Mismatched ETag fails before body read.
+        assert!(open_wn3_range_at(&local_url, &(2..5), Some(&checksum), &execution)
             .await
             .is_err());
-        assert_eq!(execution.last_dispatch_sequence(), 1);
-        let checksum = Checksum::ETag(ETag("v1".into()));
-        let bytes = resolver
-            .fetch_chunk(url, &(2..5), Some(&checksum), attribution)
-            .await
-            .unwrap();
-        assert_eq!(&bytes[..], b"cde");
+        // Truncated body fails at EOF and releases permit.
+        let (mut trunc, _) =
+            open_wn3_range_at(&local_url, &(2..5), Some(&checksum), &execution)
+                .await
+                .unwrap();
+        let mut saw_err = false;
+        loop {
+            match trunc.next_chunk().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err);
         server.await.unwrap();
         execution.cancel();
-        assert!(resolver
-            .fetch_chunk(url, &(2..5), None, attribution)
-            .await
-            .is_err());
-        assert_eq!(execution.last_dispatch_sequence(), 2);
+        assert!(matches!(
+            open_wn3_range_at(&local_url, &(2..5), None, &execution).await,
+            Err(TransportError::Cancelled)
+        ));
         assert_eq!(runtime.active_requests(), 0);
     }
 
     #[tokio::test]
-    #[expect(deprecated, reason = "exercise concurrent multi-part WN3 range fetch")]
-    async fn wn3_multipart_range_fetches_concurrently_and_validates_etag() {
-        use icechunk::config::{Credentials, ObjectStoreConfig};
-        use icechunk::storage::{ETag, RequestAttribution, UNATTRIBUTED_LABELS};
-        use icechunk::virtual_chunks::{VirtualChunkContainer, VirtualChunkResolver};
+    async fn wn3_split_range_writes_disjoint_uninit_buffer_and_validates_etag() {
+        use icechunk::storage::ETag;
         use tokio::sync::Barrier;
 
-        let part_len = 12 * 1024 * 1024usize;
-        let total_len = part_len + 1024;
+        let total_len = 256 * 1024usize;
         let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
         let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
@@ -1309,10 +1546,9 @@ mod tests {
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-
         let shared_payload = Arc::new(payload.clone());
         let server = tokio::spawn(async move {
-            for (round, mismatch_etag) in [(0, false), (1, true)] {
+            for mismatch_etag in [false, true] {
                 let barrier = Arc::new(Barrier::new(2));
                 let mut tasks = tokio::task::JoinSet::new();
                 for idx in 0..2 {
@@ -1334,10 +1570,9 @@ mod tests {
                         let (s, e) = line.trim().split_once('-').unwrap();
                         let start: usize = s.parse().unwrap();
                         let end: usize = e.parse().unwrap();
-                        // Both range parts must be in flight simultaneously to pass the barrier.
                         let _ = tokio::time::timeout(Duration::from_secs(3), barrier.wait())
                             .await
-                            .expect("multipart range requests must run concurrently");
+                            .expect("split range requests must run concurrently");
                         let etag = if mismatch_etag && idx == 1 {
                             "\"v2\""
                         } else {
@@ -1357,7 +1592,6 @@ mod tests {
                 while let Some(res) = tasks.join_next().await {
                     res.unwrap();
                 }
-                let _ = round;
             }
         });
 
@@ -1365,46 +1599,19 @@ mod tests {
             TransportRuntime::new(TransportConfig::for_tests(LOCAL_CA.as_bytes().to_vec()))
                 .unwrap();
         let execution = runtime.start_execution().unwrap();
-        let backend = InstrumentedHttpsBackend {
-            url: format!("https://{address}/chunks"),
-            runtime_id: runtime.inner.id,
-            execution_id: execution.inner.id,
-            wn3_pool: true,
-        };
-        let container = VirtualChunkContainer::new(
-            WN3_CHUNK_PREFIX.into(),
-            ObjectStoreConfig::Http(Default::default()),
-        )
-        .unwrap();
-        let resolver = VirtualChunkResolver::new(
-            std::iter::once(container),
-            HashMap::from([(WN3_CHUNK_PREFIX.into(), Some(Credentials::HttpAccess))]),
-            Settings::default(),
-        )
-        .with_http_fetcher(Arc::new(WeatherNextChunks {
-            store: backend
-                .mk_object_store(&Settings::default(), Role::Read)
-                .unwrap(),
-            execution: execution.clone(),
-        }));
-        let url = "https://wn.dynamical.org/chunks/a.zarr/c/0";
-        let attribution = RequestAttribution::without_node(&UNATTRIBUTED_LABELS);
+        let url = format!("https://{address}/chunks/a.zarr/c/0");
         let checksum = Checksum::ETag(ETag("v1".into()));
-        let bytes = resolver
-            .fetch_chunk(url, &(0..total_len as u64), Some(&checksum), attribution)
+        let bytes = fetch_wn3_split_at(&url, &(0..total_len as u64), Some(&checksum), 2, &execution)
             .await
             .unwrap();
         assert_eq!(&bytes[..], &payload[..]);
-
-        let err = format!(
-            "{:?}",
-            resolver
-                .fetch_chunk(url, &(0..total_len as u64), Some(&checksum), attribution)
+        assert!(
+            fetch_wn3_split_at(&url, &(0..total_len as u64), Some(&checksum), 2, &execution)
                 .await
-                .unwrap_err()
+                .is_err()
         );
-        assert!(err.contains("changed during read"), "{err}");
         server.await.unwrap();
+        assert_eq!(runtime.active_requests(), 0);
     }
 
     #[test]

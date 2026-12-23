@@ -33,7 +33,7 @@ fn varchar_batch(rows: Vec<Vec<u8>>) -> BatchInput {
     let offsets_ptr = offsets.as_ptr();
     let column = Box::new(Column {
         kind: crate::abi::COLUMN_VARCHAR,
-        reserved: 0,
+        flags: 0,
         count: count as u64,
         validity: ptr::null(),
         data: data_ptr,
