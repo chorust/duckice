@@ -10,6 +10,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # and compile the Rust staticlib with its `test-probes` feature. Release builds
 # never do; `make release` leaves this OFF.
 option(DUCKICE_TESTING "Build the test-only probes into the extension" OFF)
+option(DUCKICE_SHARE_CARGO_TARGET_DIR
+       "Reuse CARGO_TARGET_DIR when DUCKICE_TESTING is ON (caller must preserve any release binary first)"
+       OFF)
 set(DUCKICE_RUST_TARGET "" CACHE STRING "Rust target triple for duckice-ffi (empty = auto-detect)")
 
 if(CMAKE_CURRENT_BINARY_DIR STREQUAL CMAKE_BINARY_DIR)
@@ -84,16 +87,30 @@ else()
   else()
     set(DUCKICE_CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo-target")
   endif()
-  set(DUCKICE_RUST_STATIC_LIBRARY
+  set(DUCKICE_CARGO_ARCHIVE
       "${DUCKICE_CARGO_TARGET_DIR}/${_duckice_rust_target}/release/libduckice_ffi.a")
+  set(DUCKICE_RUST_STATIC_LIBRARY "${DUCKICE_CARGO_ARCHIVE}")
   set(DUCKICE_CARGO_OUTPUT_DIR "${DUCKICE_CARGO_TARGET_DIR}")
+  set(DUCKICE_RUST_COPY_COMMAND)
   # Give the test build its own Cargo target directory so toggling
-  # DUCKICE_TESTING never clobbers the release archive.
+  # DUCKICE_TESTING never clobbers the release archive unless opted in.
   if(DUCKICE_TESTING)
     set(DUCKICE_CARGO_FEATURES "--features" "test-probes")
-    set(DUCKICE_RUST_STATIC_LIBRARY
-        "${DUCKICE_CARGO_TARGET_DIR}-test/${_duckice_rust_target}/release/libduckice_ffi.a")
-    set(DUCKICE_CARGO_OUTPUT_DIR "${DUCKICE_CARGO_TARGET_DIR}-test")
+    if(DUCKICE_SHARE_CARGO_TARGET_DIR)
+      set(DUCKICE_RUST_STATIC_LIBRARY
+          "${CMAKE_CURRENT_BINARY_DIR}/libduckice_ffi_test.a")
+      set(DUCKICE_RUST_COPY_COMMAND
+          COMMAND "${CMAKE_COMMAND}" -E copy
+                  "${DUCKICE_CARGO_ARCHIVE}"
+                  "${DUCKICE_RUST_STATIC_LIBRARY}"
+          COMMAND "${CMAKE_COMMAND}" -E rm -f
+                  "${DUCKICE_CARGO_ARCHIVE}")
+    else()
+      set(DUCKICE_CARGO_OUTPUT_DIR "${DUCKICE_CARGO_TARGET_DIR}-test")
+      set(DUCKICE_CARGO_ARCHIVE
+          "${DUCKICE_CARGO_OUTPUT_DIR}/${_duckice_rust_target}/release/libduckice_ffi.a")
+      set(DUCKICE_RUST_STATIC_LIBRARY "${DUCKICE_CARGO_ARCHIVE}")
+    endif()
   else()
     set(DUCKICE_CARGO_FEATURES)
   endif()
@@ -118,6 +135,7 @@ else()
             --locked
             ${DUCKICE_CARGO_FEATURES}
             --target "${_duckice_rust_target}"
+    ${DUCKICE_RUST_COPY_COMMAND}
     DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
       "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.lock"

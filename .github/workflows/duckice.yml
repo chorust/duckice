@@ -31,18 +31,27 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      skip: ${{ steps.matrix.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-tags: true
           persist-credentials: false
       - name: Emit build matrix
         id: matrix
         run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]] && \
+             [[ -n "$(git tag --points-at HEAD 'v*')" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
           matrix=$(python3 scripts/release_tools.py matrix)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   offline:
     name: Build and offline regression (${{ matrix.version }} / ${{ matrix.platform }})
+    if: needs.prepare.outputs.skip != 'true'
     needs: prepare
     strategy:
       fail-fast: false
@@ -117,10 +126,17 @@ jobs:
           build_dir=build/ci
           test_extension="$build_dir/extension/duckice/duckice.duckdb_extension"
           release_extension=dist/duckice.duckdb_extension
+          case "$DUCKICE_EXPECTED_DUCKDB_PLATFORM" in
+            linux_arm64) rust_target=aarch64-unknown-linux-gnu ;;
+            linux_amd64) rust_target=x86_64-unknown-linux-gnu ;;
+            osx_arm64) rust_target=aarch64-apple-darwin ;;
+            *) echo "Unsupported platform $DUCKICE_EXPECTED_DUCKDB_PLATFORM" >&2; exit 1 ;;
+          esac
           build_jobs=4
           cmake_flags=(
             -DCMAKE_BUILD_TYPE=Release
             -DCARGO_TARGET_DIR="$PWD/target"
+            -DDUCKICE_RUST_TARGET="$rust_target"
             -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake"
             -DEXTENSION_STATIC_BUILD=ON
             -DBUILD_UNITTESTS=OFF -DBUILD_SHELL=OFF -DNATIVE_ARCH=FALSE
@@ -133,6 +149,7 @@ jobs:
           )
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             build_jobs=3
+            export MACOSX_DEPLOYMENT_TARGET=11.0
             cmake_flags+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0)
           fi
           cmake -S duckdb -B "$build_dir" "${cmake_flags[@]}" -DDUCKICE_TESTING=OFF \
@@ -140,10 +157,12 @@ jobs:
           cmake --build "$build_dir" --target duckice_loadable_extension --parallel "$build_jobs" \
             2>&1 | tee -a artifacts/release.log
           cp "$test_extension" "$release_extension"
-          cargo test --locked --workspace --all-features 2>&1 | tee artifacts/rust.log
+          CARGO_TARGET_DIR="$PWD/target" cargo test --release --locked --workspace --all-features \
+            --target "$rust_target" 2>&1 | tee artifacts/rust.log
 
-          # Reuse the DuckDB objects; only DuckIce changes when enabling probes.
-          cmake -S duckdb -B "$build_dir" -DDUCKICE_TESTING=ON 2>&1 | tee artifacts/test-build.log
+          # Reuse both DuckDB objects and compiled Rust dependencies; dist/ already holds the probe-free release binary.
+          cmake -S duckdb -B "$build_dir" -DDUCKICE_TESTING=ON -DDUCKICE_SHARE_CARGO_TARGET_DIR=ON \
+            2>&1 | tee artifacts/test-build.log
           cmake --build "$build_dir" --target duckice_loadable_extension --parallel "$build_jobs" \
             2>&1 | tee -a artifacts/test-build.log
           make test-offline BUILD_DIR="$build_dir" EXTENSION_PATH="$release_extension" \
