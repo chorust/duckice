@@ -43,7 +43,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RELEASE_ARTIFACT = REPO_ROOT / "build" / "release" / "extension" / "duckice" / "duckice.duckdb_extension"
 EXPECTED_DUCKDB_VERSION = os.environ.get("DUCKICE_EXPECTED_DUCKDB_VERSION", "v1.5.5")
 EXPECTED_DUCKDB_PLATFORM = os.environ.get("DUCKICE_EXPECTED_DUCKDB_PLATFORM", "linux_arm64")
-EXPECTED_EXTENSION_VERSION = {"0.4.0", "v0.4.0"}
+EXPECTED_EXTENSION_VERSION = {"0.4.1", "v0.4.1"}
 DUCKICE_INIT_SYMBOL = "duckice_duckdb_cpp_init"
 PROBE_NAMES = ("duckice_test_https", "duckice_test_geos")
 COMMAND_TIMEOUT_SECONDS = 60
@@ -190,14 +190,16 @@ def get_public_symbols(artifact: Path) -> list[str]:
     nm = shutil.which("nm") or shutil.which("llvm-nm")
     if nm is None:
         raise PackagingFailure("Cannot inspect the release dynamic symbol table: neither nm nor llvm-nm is installed.")
-    args = [nm, "-D", "-g", "--defined-only", str(artifact)]
+    is_macos = sys.platform == "darwin"
+    flags = ["-g", "-U"] if is_macos else ["-D", "-g", "--defined-only"]
+    args = [nm, *flags, str(artifact)]
     completed = run_process(args, "reading release dynamic symbols", timeout=30)
     require_success(completed, "reading release dynamic symbols", args)
     symbols = set()
     for line in completed.stdout.splitlines():
         fields = line.split()
         if len(fields) >= 2:
-            symbol = fields[-1].split("@@", 1)[0]
+            symbol = fields[-1].removeprefix("_") if is_macos else fields[-1].split("@@", 1)[0]
             if symbol:
                 symbols.add(symbol)
     return sorted(symbols)

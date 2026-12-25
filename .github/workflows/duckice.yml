@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Read pinned DuckDB versions
+    name: Read pinned DuckDB runtimes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -37,15 +37,17 @@ jobs:
           persist-credentials: false
       - name: Emit build matrix
         id: matrix
-        run: echo "matrix=$(python3 scripts/release_tools.py matrix)" >> "$GITHUB_OUTPUT"
+        run: |
+          matrix=$(python3 scripts/release_tools.py matrix)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   offline:
-    name: Build and offline regression (${{ matrix.version }} / linux_arm64)
+    name: Build and offline regression (${{ matrix.version }} / ${{ matrix.platform }})
     needs: prepare
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
       DUCKDB_VERSION: ${{ matrix.version }}
@@ -54,6 +56,7 @@ jobs:
       DUCKDB_CLI_SHA256: ${{ matrix.cli_archive_sha256 }}
       DUCKDB_SPATIAL_SHA256: ${{ matrix.spatial_archive_sha256 }}
       DUCKICE_EXPECTED_DUCKDB_VERSION: ${{ matrix.version }}
+      DUCKICE_EXPECTED_DUCKDB_PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,19 +71,23 @@ jobs:
           path: duckdb
           persist-credentials: false
 
-      - name: Install build and test tools
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake pkg-config libssl-dev python3-venv unzip
-          python3 -m venv "$RUNNER_TEMP/duckice-python"
-          "$RUNNER_TEMP/duckice-python/bin/python" -m pip install \
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev unzip
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install \
             "duckdb==${DUCKDB_VERSION#v}" numpy==2.5.2 zarr==3.4.2 icechunk==2.4.2
-          echo "$RUNNER_TEMP/duckice-python/bin" >> "$GITHUB_PATH"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.0
-          targets: aarch64-unknown-linux-gnu
 
       - name: Install matching DuckDB CLI and Spatial
         run: |
@@ -88,7 +95,7 @@ jobs:
           mkdir -p "$cli_dir"
           curl -fsSL --retry 3 -o "$cli_dir/$DUCKDB_CLI_ASSET" \
             "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/$DUCKDB_CLI_ASSET"
-          printf '%s  %s\n' "$DUCKDB_CLI_SHA256" "$cli_dir/$DUCKDB_CLI_ASSET" | sha256sum -c
+          printf '%s  %s\n' "$DUCKDB_CLI_SHA256" "$cli_dir/$DUCKDB_CLI_ASSET" | shasum -a 256 -c
           case "$DUCKDB_CLI_ASSET" in
             *.zip) unzip -q "$cli_dir/$DUCKDB_CLI_ASSET" -d "$cli_dir" ;;
             *.tar.gz) tar -xzf "$cli_dir/$DUCKDB_CLI_ASSET" -C "$cli_dir" ;;
@@ -96,8 +103,8 @@ jobs:
           esac
           "$cli_dir/duckdb" --version
           curl -fsSL --retry 3 -o "$cli_dir/spatial.gz" \
-            "https://extensions.duckdb.org/$DUCKDB_VERSION/linux_arm64/spatial.duckdb_extension.gz"
-          printf '%s  %s\n' "$DUCKDB_SPATIAL_SHA256" "$cli_dir/spatial.gz" | sha256sum -c
+            "https://extensions.duckdb.org/$DUCKDB_VERSION/$DUCKICE_EXPECTED_DUCKDB_PLATFORM/spatial.duckdb_extension.gz"
+          printf '%s  %s\n' "$DUCKDB_SPATIAL_SHA256" "$cli_dir/spatial.gz" | shasum -a 256 -c
           gzip -dc "$cli_dir/spatial.gz" > "$cli_dir/spatial.duckdb_extension"
           "$cli_dir/duckdb" -no-init -batch -bail -c \
             "INSTALL '$cli_dir/spatial.duckdb_extension'; LOAD spatial;"
@@ -108,13 +115,18 @@ jobs:
           test "$(git -C duckdb rev-parse HEAD)" = "$DUCKDB_SOURCE_COMMIT"
           mkdir -p artifacts
           version_flags="-DDUCKDB_EXPLICIT_VERSION=$DUCKDB_VERSION -DGIT_COMMIT_HASH=$DUCKDB_SOURCE_COMMIT -DOVERRIDE_GIT_DESCRIBE=$DUCKDB_VERSION-0-g${DUCKDB_SOURCE_COMMIT:0:8}"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            version_flags="$version_flags -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"
+          fi
           make release \
-            DUCKDB_PLATFORM=linux_arm64 \
+            DUCKDB_PLATFORM="$DUCKICE_EXPECTED_DUCKDB_PLATFORM" \
             CARGO_TARGET_DIR="$PWD/target" \
             EXT_FLAGS="-DBUILD_UNITTESTS=OFF -DBUILD_SHELL=OFF -DNATIVE_ARCH=FALSE -DDUCKDB_OPTIMIZATION_PROFILE=NONE $version_flags" \
             2>&1 | tee artifacts/release.log
           cargo test --locked --workspace --all-features 2>&1 | tee artifacts/rust.log
-          make test-build TEST_CMAKE_FLAGS="$version_flags" 2>&1 | tee artifacts/test-build.log
+          make test-build \
+            TEST_CMAKE_FLAGS="$version_flags -DDUCKDB_EXPLICIT_PLATFORM=$DUCKICE_EXPECTED_DUCKDB_PLATFORM" \
+            2>&1 | tee artifacts/test-build.log
           make test-offline 2>&1 | tee artifacts/offline.log
 
       - name: Verify release package and host platform
@@ -126,9 +138,13 @@ jobs:
           grep -qx '0' artifacts/release-probes.log
           duckdb -no-init -batch -bail -csv -noheader -c 'SELECT platform FROM pragma_platform();' \
             | tee artifacts/platform.log
-          grep -qx 'linux_arm64' artifacts/platform.log
-          readelf -d "$extension" | tee artifacts/dynamic-dependencies.log
-          if grep -qi 'NEEDED.*libgeos' artifacts/dynamic-dependencies.log; then
+          grep -Fxq "$DUCKICE_EXPECTED_DUCKDB_PLATFORM" artifacts/platform.log
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            otool -L "$extension" | tee artifacts/dynamic-dependencies.log
+          else
+            readelf -d "$extension" | tee artifacts/dynamic-dependencies.log
+          fi
+          if grep -qi 'libgeos' artifacts/dynamic-dependencies.log; then
             echo 'The extension must link GEOS statically.' >&2
             exit 1
           fi
@@ -139,12 +155,12 @@ jobs:
           cp build/release/extension/duckice/duckice.duckdb_extension dist/
           cp "$(command -v duckdb)" dist/duckdb
           cp "$RUNNER_TEMP/duckdb-cli/spatial.duckdb_extension" dist/
-          sha256sum dist/duckice.duckdb_extension | cut -d ' ' -f 1 > dist/extension.sha256
+          shasum -a 256 dist/duckice.duckdb_extension | cut -d ' ' -f 1 > dist/extension.sha256
           printf '%s\n' "$GITHUB_SHA" > dist/source-commit
 
       - uses: actions/upload-artifact@v4
         with:
-          name: duckice-${{ matrix.version }}-linux_arm64
+          name: duckice-${{ matrix.version }}-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
@@ -153,19 +169,19 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: duckice-offline-${{ matrix.version }}-linux_arm64
+          name: duckice-offline-${{ matrix.version }}-${{ matrix.platform }}
           path: artifacts/
           if-no-files-found: warn
           retention-days: 30
 
   online:
-    name: Public GFS benchmarks (${{ matrix.version }} / linux_arm64)
+    name: Public GFS benchmarks (${{ matrix.version }} / ${{ matrix.platform }})
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_online)
     needs: [prepare, offline]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       DUCKDB_VERSION: ${{ matrix.version }}
@@ -179,23 +195,23 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: duckice-${{ matrix.version }}-linux_arm64
+          name: duckice-${{ matrix.version }}-${{ matrix.platform }}
           path: build/release
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Run benchmarks on the tested extension
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-venv
-          python3 -m venv "$RUNNER_TEMP/duckice-python"
-          "$RUNNER_TEMP/duckice-python/bin/python" -m pip install \
+          python3 -m pip install \
             "duckdb==${DUCKDB_VERSION#v}" numpy==2.5.2 zarr==3.4.2 icechunk==2.4.2
           test "$(< build/release/source-commit)" = "$GITHUB_SHA"
           chmod +x build/release/duckdb
-          printf '%s  %s\n' "$(< build/release/extension.sha256)" build/release/duckice.duckdb_extension | sha256sum -c
+          printf '%s  %s\n' "$(< build/release/extension.sha256)" build/release/duckice.duckdb_extension | shasum -a 256 -c
           build/release/duckdb -no-init -batch -bail -c \
             "INSTALL '$PWD/build/release/spatial.duckdb_extension'; LOAD spatial;"
           mkdir -p artifacts
-          make test-online PYTHON="$RUNNER_TEMP/duckice-python/bin/python" DUCKDB="$PWD/build/release/duckdb" \
+          make test-online DUCKDB="$PWD/build/release/duckdb" \
             EXTENSION_PATH=build/release/duckice.duckdb_extension \
             2>&1 | tee artifacts/online.log
 
@@ -203,7 +219,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: duckice-online-${{ matrix.version }}-linux_arm64
+          name: duckice-online-${{ matrix.version }}-${{ matrix.platform }}
           path: artifacts/
           if-no-files-found: warn
           retention-days: 30
@@ -223,7 +239,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: duckice-v*-linux_arm64
+          pattern: duckice-v*
           path: dist
 
       - name: Assemble and verify all release packages
@@ -242,7 +258,7 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft "${flags[@]}" \
             --title "DuckIce $GITHUB_REF_NAME" \
-            --notes "CI-verified unsigned Linux ARM64 binaries built on Ubuntu 24.04. See manifest.json for the supported DuckDB versions. Match the version in the filename to your DuckDB CLI. Verify SHA256SUMS, unzip, and LOAD duckice.duckdb_extension by path with duckdb -unsigned." \
+            --notes "CI-verified unsigned binaries for Linux ARM64, Linux AMD64 (Ubuntu 24.04), and macOS ARM64. See manifest.json for the supported DuckDB versions and platforms. Match both to your DuckDB CLI. Verify SHA256SUMS, unzip, and LOAD duckice.duckdb_extension by path with duckdb -unsigned." \
             ./*.gz ./*.zip manifest.json SHA256SUMS
           verify_dir=$(mktemp -d)
           gh release download "$GITHUB_REF_NAME" --dir "$verify_dir"

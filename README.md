@@ -26,7 +26,7 @@ duckice 是一个只读 DuckDB 扩展（Rust + C++ 薄层），直接查询版�
 
 ### GitHub Release
 
-发布工作流在 Linux ARM64（`linux_arm64`）上分别为 DuckDB **v1.5.4 / v1.5.5 / v1.5.6 / v2.0.0 / v2.0.1** 构建独立二进制，并使用对应官方 CLI 和签名 Spatial 扩展完成离线回归与公开 GFS 基准测试后，才发布 ZIP / gzip 包、`manifest.json` 和 `SHA256SUMS`。
+发布工作流为 Linux ARM64（`linux_arm64`）、Linux AMD64（`linux_amd64`）和 macOS ARM64（`osx_arm64`）分别构建 DuckDB **v1.5.4 / v1.5.5 / v1.5.6 / v2.0.0 / v2.0.1** 的独立二进制。每个产物都使用对应官方 CLI 和签名 Spatial 扩展完成离线回归与公开 GFS 基准测试后，才发布 ZIP / gzip 包、`manifest.json` 和 `SHA256SUMS`。
 
 先确认本机 DuckDB 版本和平台：
 
@@ -35,11 +35,12 @@ SELECT version();
 PRAGMA platform;
 ```
 
-从 [DuckIce v0.4.0](https://github.com/chorust/duckice/releases/tag/v0.4.0) 下载 `SHA256SUMS` 与版本匹配的 ZIP 包（下例为 DuckDB v2.0.1 / Linux ARM64）：
+从 [GitHub Releases](https://github.com/chorust/duckice/releases) 下载 `SHA256SUMS` 与 DuckDB 版本、平台均匹配的 ZIP 包（下例为 DuckIce v0.4.1 / DuckDB v2.0.1 / macOS ARM64）：
 
 ```sh
-sha256sum --ignore-missing --check SHA256SUMS
-unzip duckice-v0.4.0-duckdb-v2.0.1-linux_arm64.zip
+package=duckice-v0.4.1-duckdb-v2.0.1-osx_arm64.zip
+grep -F "  $package" SHA256SUMS | shasum -a 256 -c
+unzip "$package"
 duckdb -unsigned -c "LOAD './duckice.duckdb_extension';"
 ```
 
@@ -255,7 +256,7 @@ PRAGMA duckice_clear_cache;
 
 ## Dev
 
-仓库内置 DuckDB 子模块固定在 `v1.5.5`。已验收目标平台为 `aarch64-unknown-linux-gnu`（`linux_arm64`），需要 Rust `1.100.0`、CMake、C++17 编译器、Python 3 和匹配版本的 DuckDB CLI。Rust 依赖由 `Cargo.lock` 锁定，GEOS 3.14.1 静态链接说明见 [docs/geos-distribution.md](docs/geos-distribution.md)。
+仓库内置 DuckDB 子模块固定在 `v1.5.5`。CI 原生构建目标为 `aarch64-unknown-linux-gnu`、`x86_64-unknown-linux-gnu` 和 `aarch64-apple-darwin`。构建和测试需要 Rust `1.100.0`、CMake、C++17 编译器、Python 3 和匹配版本的 DuckDB CLI。Rust 依赖由 `Cargo.lock` 锁定，GEOS 3.14.1 静态链接说明见 [docs/geos-distribution.md](docs/geos-distribution.md)。
 
 ```sh
 git submodule update --init --recursive

@@ -26,7 +26,7 @@ duckice is a read-only DuckDB extension (Rust core + thin C++ layer) for queryin
 
 ### GitHub Release
 
-The release workflow builds separate Linux ARM64 (`linux_arm64`) binaries for DuckDB **v1.5.4 / v1.5.5 / v1.5.6 / v2.0.0 / v2.0.1**. Each binary is verified against its matching official DuckDB CLI and signed Spatial extension on both offline regression and public GFS benchmarks before publishing ZIP and gzip packages, `manifest.json`, and `SHA256SUMS`.
+The release workflow builds separate binaries for Linux ARM64 (`linux_arm64`), Linux AMD64 (`linux_amd64`), and macOS ARM64 (`osx_arm64`) for DuckDB **v1.5.4 / v1.5.5 / v1.5.6 / v2.0.0 / v2.0.1**. Each binary is verified against its matching official DuckDB CLI and signed Spatial extension on both offline regression and public GFS benchmarks before publishing ZIP and gzip packages, `manifest.json`, and `SHA256SUMS`.
 
 Check your DuckDB version and platform first:
 
@@ -35,11 +35,12 @@ SELECT version();
 PRAGMA platform;
 ```
 
-From [DuckIce v0.4.0](https://github.com/chorust/duckice/releases/tag/v0.4.0), download `SHA256SUMS` and the ZIP matching your DuckDB version (example for DuckDB v2.0.1 / Linux ARM64):
+From [GitHub Releases](https://github.com/chorust/duckice/releases), download `SHA256SUMS` and the ZIP matching your DuckDB version and platform (example for DuckIce v0.4.1 / DuckDB v2.0.1 / macOS ARM64):
 
 ```sh
-sha256sum --ignore-missing --check SHA256SUMS
-unzip duckice-v0.4.0-duckdb-v2.0.1-linux_arm64.zip
+package=duckice-v0.4.1-duckdb-v2.0.1-osx_arm64.zip
+grep -F "  $package" SHA256SUMS | shasum -a 256 -c
+unzip "$package"
 duckdb -unsigned -c "LOAD './duckice.duckdb_extension';"
 ```
 
@@ -255,7 +256,7 @@ Cold populate overhead: `0.1°` 24 lead moved from `25.963s` to `27.354s` (`+1.3
 
 ## Dev
 
-The checked-in DuckDB submodule is pinned to `v1.5.5`. The validated target is `aarch64-unknown-linux-gnu` (`linux_arm64`) with Rust `1.100.0`, CMake, a C++17 compiler, Python 3, and the matching DuckDB CLI. Rust dependencies are locked in `Cargo.lock`; GEOS 3.14.1 static linking is documented in [docs/geos-distribution.md](docs/geos-distribution.md).
+The checked-in DuckDB submodule is pinned to `v1.5.5`. CI builds natively for `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, and `aarch64-apple-darwin`. Builds and tests require Rust `1.100.0`, CMake, a C++17 compiler, Python 3, and the matching DuckDB CLI. Rust dependencies are locked in `Cargo.lock`; GEOS 3.14.1 static linking is documented in [docs/geos-distribution.md](docs/geos-distribution.md).
 
 ```sh
 git submodule update --init --recursive
