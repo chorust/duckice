@@ -232,7 +232,7 @@ where
         .ok_or_else(|| LayoutError::new(name, "not a coordinate array"))?;
     let path = format!("/{name}");
     let array: Array<S> = Array::async_open(store, &path).await.map_err(|error| {
-        let hint = if name == "latitude"
+        let hint = if matches!(name, "latitude" | "longitude")
             && matches!(error, zarrs::array::ArrayCreateError::MissingMetadata)
         {
             "; forecasts with statistic/y/x axes require statistic := 'mean' or another statistic"
@@ -518,6 +518,21 @@ mod tests {
                 serde_json::json!({"cname": "zstd", "clevel": 3, "shuffle": "shuffle", "typesize": 8}),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn missing_spatial_axis_suggests_statistic() {
+        let store = Arc::new(zarrs::storage::store::AsyncMemoryStore::new());
+        for name in ["latitude", "longitude"] {
+            let error = open_coordinate(Arc::clone(&store), name)
+                .await
+                .err()
+                .expect("coordinate metadata is absent");
+            assert!(
+                error.to_string().contains("require statistic :="),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -113,25 +113,45 @@ jobs:
       - name: Build release and run Rust and offline tests
         run: |
           test "$(git -C duckdb rev-parse HEAD)" = "$DUCKDB_SOURCE_COMMIT"
-          mkdir -p artifacts
-          version_flags="-DDUCKDB_EXPLICIT_VERSION=$DUCKDB_VERSION -DGIT_COMMIT_HASH=$DUCKDB_SOURCE_COMMIT -DOVERRIDE_GIT_DESCRIBE=$DUCKDB_VERSION-0-g${DUCKDB_SOURCE_COMMIT:0:8}"
+          mkdir -p artifacts dist
+          build_dir=build/ci
+          test_extension="$build_dir/extension/duckice/duckice.duckdb_extension"
+          release_extension=dist/duckice.duckdb_extension
+          build_jobs=4
+          cmake_flags=(
+            -DCMAKE_BUILD_TYPE=Release
+            -DCARGO_TARGET_DIR="$PWD/target"
+            -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake"
+            -DEXTENSION_STATIC_BUILD=ON
+            -DBUILD_UNITTESTS=OFF -DBUILD_SHELL=OFF -DNATIVE_ARCH=FALSE
+            -DENABLE_EXTENSION_AUTOLOADING=OFF -DENABLE_EXTENSION_AUTOINSTALL=OFF
+            -DDUCKDB_OPTIMIZATION_PROFILE=NONE
+            -DDUCKDB_EXPLICIT_PLATFORM="$DUCKICE_EXPECTED_DUCKDB_PLATFORM"
+            -DDUCKDB_EXPLICIT_VERSION="$DUCKDB_VERSION"
+            -DGIT_COMMIT_HASH="$DUCKDB_SOURCE_COMMIT"
+            -DOVERRIDE_GIT_DESCRIBE="$DUCKDB_VERSION-0-g${DUCKDB_SOURCE_COMMIT:0:8}"
+          )
           if [[ "$RUNNER_OS" == "macOS" ]]; then
-            version_flags="$version_flags -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"
+            build_jobs=3
+            cmake_flags+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0)
           fi
-          make release \
-            DUCKDB_PLATFORM="$DUCKICE_EXPECTED_DUCKDB_PLATFORM" \
-            CARGO_TARGET_DIR="$PWD/target" \
-            EXT_FLAGS="-DBUILD_UNITTESTS=OFF -DBUILD_SHELL=OFF -DNATIVE_ARCH=FALSE -DDUCKDB_OPTIMIZATION_PROFILE=NONE $version_flags" \
+          cmake -S duckdb -B "$build_dir" "${cmake_flags[@]}" -DDUCKICE_TESTING=OFF \
             2>&1 | tee artifacts/release.log
+          cmake --build "$build_dir" --target duckice_loadable_extension --parallel "$build_jobs" \
+            2>&1 | tee -a artifacts/release.log
+          cp "$test_extension" "$release_extension"
           cargo test --locked --workspace --all-features 2>&1 | tee artifacts/rust.log
-          make test-build \
-            TEST_CMAKE_FLAGS="$version_flags -DDUCKDB_EXPLICIT_PLATFORM=$DUCKICE_EXPECTED_DUCKDB_PLATFORM" \
-            2>&1 | tee artifacts/test-build.log
-          make test-offline 2>&1 | tee artifacts/offline.log
+
+          # Reuse the DuckDB objects; only DuckIce changes when enabling probes.
+          cmake -S duckdb -B "$build_dir" -DDUCKICE_TESTING=ON 2>&1 | tee artifacts/test-build.log
+          cmake --build "$build_dir" --target duckice_loadable_extension --parallel "$build_jobs" \
+            2>&1 | tee -a artifacts/test-build.log
+          make test-offline BUILD_DIR="$build_dir" EXTENSION_PATH="$release_extension" \
+            TEST_EXTENSION_PATH="$test_extension" 2>&1 | tee artifacts/offline.log
 
       - name: Verify release package and host platform
         run: |
-          extension="$GITHUB_WORKSPACE/build/release/extension/duckice/duckice.duckdb_extension"
+          extension="$GITHUB_WORKSPACE/dist/duckice.duckdb_extension"
           duckdb -unsigned -no-init -batch -bail -csv -noheader -c \
             "LOAD '$extension'; SELECT count(*) FROM duckdb_functions() WHERE function_name LIKE 'duckice_test_%';" \
             | tee artifacts/release-probes.log
@@ -149,10 +169,8 @@ jobs:
             exit 1
           fi
 
-      - name: Stage the verified extension and runtime
+      - name: Stage the verified runtime
         run: |
-          mkdir -p dist
-          cp build/release/extension/duckice/duckice.duckdb_extension dist/
           cp "$(command -v duckdb)" dist/duckdb
           cp "$RUNNER_TEMP/duckdb-cli/spatial.duckdb_extension" dist/
           shasum -a 256 dist/duckice.duckdb_extension | cut -d ' ' -f 1 > dist/extension.sha256

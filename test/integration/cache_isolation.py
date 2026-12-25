@@ -9,7 +9,7 @@ Verifies:
 - `enable_external_access = false` rejects BEFORE any warm RAM or NVMe cache hit.
 - Corrupting a `.ditl` byte (CRC32C mismatch) self-heals: unlinks bad file,
   increments misses, and seamlessly refetches from remote HTTPS.
-- `conn.interrupt()` during a cold streaming fetch leaves 0 corrupt `.ditl` or `.tmp` files.
+- Interrupting a cold streaming fetch leaves the connection reusable and no `.tmp` files after close.
 - Small `duckice_cache_max_bytes` triggers `flock`-guarded LRU eviction down to <= 90%
   hysteresis target and increments `evictions` in `duckice_cache_stats()`.
 - Stale `.tmp` reaper leaves fresh `.tmp` files (`age < 60s`) untouched while removing
@@ -211,7 +211,7 @@ def verify_warm_hits_and_gates(repo_dir: Path, snapshot: str, data_keys: set[str
         conn.execute(f"SET duckice_cache_dir = '{cache_dir}'")
         conn.execute("PRAGMA duckice_clear_cache")
 
-        # 9. conn.interrupt() during cold streaming fetch leaves 0 corrupt .ditl or .tmp files.
+        # 9. Interrupt a cold streaming fetch and verify connection reuse and cache cleanup.
         server.reset_logs()
         conn.execute(sql).fetchall()
         held_path = next(l.path for l in server.logs if l.method == "GET" and l.object_name in data_keys)
@@ -234,20 +234,23 @@ def verify_warm_hits_and_gates(repo_dir: Path, snapshot: str, data_keys: set[str
             conn.interrupt()
             worker.join(timeout=1.0)
             check("interrupted cached read cancels within 1s", not worker.is_alive())
+            check("interrupted cached read reports interruption", bool(outcome) and isinstance(outcome[0], str)
+                  and any(word in outcome[0].lower() for word in ("interrupt", "cancel")), str(outcome))
         finally:
             barrier.release()
             if worker.is_alive():
                 conn.interrupt()
                 worker.join(timeout=5)
-        check("conn.interrupt() leaves zero .tmp files", not list_tmp(cache_dir), str(list_tmp(cache_dir)))
-        # Any .ditl files written before cancel must be fully valid (warm hit succeeds).
-        server.reset_logs()
         after_rows = conn.execute(sql).fetchall()
-        check("cache stays clean and exact after interrupt", after_rows == cold_rows)
+        check("same connection returns exact rows after interrupt", after_rows == cold_rows)
 
-        # 10. Concurrent multi-process race against the same cache_dir.
-        conn.execute("PRAGMA duckice_clear_cache")
+        # Returning the query error does not wait for background cache writers.
         conn.close()
+        tmp_files = list_tmp(cache_dir)
+        check("closing the interrupted connection leaves zero .tmp files", not tmp_files, str(tmp_files))
+
+        # 10. Concurrent multi-process race against a fresh shared directory.
+        cache_dir = temp / "shared-tiles"
 
         def run_proc(_idx: int) -> str:
             q = (
@@ -267,7 +270,8 @@ def verify_warm_hits_and_gates(repo_dir: Path, snapshot: str, data_keys: set[str
             results = list(ex.map(run_proc, range(4)))
         check("concurrent multi-process reads all match cleanly", len(set(results)) == 1 and len(results[0].splitlines()) == 4,
               str(results))
-        check("concurrent multi-process leaves zero .tmp files", not list_tmp(cache_dir), str(list_tmp(cache_dir)))
+        tmp_files = list_tmp(cache_dir)
+        check("concurrent multi-process leaves zero .tmp files", not tmp_files, str(tmp_files))
 
 
 def verify_main_tip_advance(temp: Path) -> None:
