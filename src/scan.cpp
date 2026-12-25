@@ -91,6 +91,13 @@ ScanGlobalState::ScanGlobalState(ClientContext &context, const ScanBindData &bin
 	if (is_read_op) {
 		ApplyLiveCacheOptions(context, req, cache_dir_storage);
 	}
+#ifdef DUCKICE_TESTING
+	if (req.op != DUCKICE_OP_TEST_GEOS) {
+		ApplyLiveTransportOptions(context, req);
+	}
+#else
+	ApplyLiveTransportOptions(context, req);
+#endif
 	if (bind.projection_pushdown && !column_ids.empty()) {
 		uint64_t mask = 0;
 		for (auto col_id : column_ids) {

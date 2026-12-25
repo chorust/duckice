@@ -33,14 +33,20 @@ const _: () = assert!(BATCH_ROWS % 8 == 0);
 #[cfg(feature = "test-probes")]
 fn report_read_stats(stats: &ReadStats) {
     eprintln!(
-        "DUCKICE_TEST_STATS decoded_chunks={} decoded_elements={} peak_buffer_bytes={} dispatched_requests={} fetch_bytes={} fetch_us={} decode_us={}",
+        "DUCKICE_TEST_STATS decoded_chunks={} decoded_elements={} peak_buffer_bytes={} dispatched_requests={} fetch_bytes={} fetch_us={} decode_us={} peak_in_flight_requests={} request_timeout_count={} request_retry_count={} max_request_duration_ms={} decode_wait_ms={} network_read_ms={}",
         stats.decoded_chunks,
         stats.decoded_elements,
         stats.peak_buffer_bytes,
         stats.dispatched_requests,
         stats.fetched_bytes,
         stats.fetch_us,
-        stats.decode_us
+        stats.decode_us,
+        stats.peak_in_flight_requests,
+        stats.request_timeout_count,
+        stats.request_retry_count,
+        stats.max_request_duration_ms,
+        stats.decode_wait_ms,
+        stats.network_read_ms,
     );
 }
 
@@ -771,6 +777,7 @@ pub(crate) fn start_read(
             })
             .await?;
         stats.dispatched_requests = execution.last_dispatch_sequence();
+        stats.apply_transport_stats(execution.stats_snapshot());
         report_read_stats(&stats);
         producer.finish();
         Ok(())

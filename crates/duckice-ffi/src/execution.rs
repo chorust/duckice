@@ -62,30 +62,37 @@ fn build_transport_runtime() -> Result<Arc<TransportRuntime>, ScanError> {
 /// overrides while still sharing the runtime's concurrency semaphore.
 pub(crate) fn start_transport_execution(
     transport: &TransportRuntime,
-    execution_timeout_sec: u64,
+    request: &CopiedRequest,
 ) -> Result<ExecutionContext, ScanError> {
-    let execution_timeout = (execution_timeout_sec > 0)
-        .then(|| Duration::from_secs(execution_timeout_sec))
+    let execution_timeout = (request.execution_timeout_sec > 0)
+        .then(|| Duration::from_secs(request.execution_timeout_sec))
         .unwrap_or(duckice_core::runtime::EXECUTION_DEADLINE);
+    #[cfg_attr(not(feature = "test-probes"), allow(unused_mut))]
+    let mut request_timeout = request
+        .request_options
+        .map(|opts| Duration::from_secs(opts.request_timeout_sec))
+        .unwrap_or_else(|| duckice_core::transport::TransportConfig::default().request_timeout);
     #[cfg(feature = "test-probes")]
     if let Ok(milliseconds) = std::env::var("DUCKICE_TEST_REQUEST_TIMEOUT_MS") {
         if !milliseconds.is_empty() {
             let milliseconds = milliseconds.parse::<u64>().map_err(|_| {
                 ScanError::new(ERROR_INTERNAL, "invalid test request timeout override")
             })?;
-            return transport
-                .start_execution_with_timeouts(
-                    Duration::from_millis(milliseconds),
-                    execution_timeout,
-                )
-                .map_err(|e| ScanError::new(ERROR_INTERNAL, e.to_string()));
+            request_timeout = Duration::from_millis(milliseconds);
         }
     }
+    if let Some(opts) = request.request_options {
+        return transport
+            .start_execution_with_options(duckice_core::transport::ExecutionOptions {
+                request_timeout,
+                execution_timeout,
+                max_in_flight_requests: opts.max_in_flight_requests as usize,
+                request_max_retries: opts.request_max_retries as usize,
+            })
+            .map_err(|e| ScanError::new(ERROR_INTERNAL, e.to_string()));
+    }
     transport
-        .start_execution_with_timeouts(
-            duckice_core::transport::TransportConfig::default().request_timeout,
-            execution_timeout,
-        )
+        .start_execution_with_timeouts(request_timeout, execution_timeout)
         .map_err(|e| ScanError::new(ERROR_INTERNAL, e.to_string()))
 }
 
@@ -521,10 +528,7 @@ impl ScanProducer {
         if state.cancel_requested || state.closed {
             return Err(ScanError::cancelled());
         }
-        let execution = start_transport_execution(
-            &self.inner.transport,
-            self.inner.request.execution_timeout_sec,
-        )?;
+        let execution = start_transport_execution(&self.inner.transport, &self.inner.request)?;
         state.transport_execution = Some(execution.clone());
         Ok(execution)
     }
@@ -1104,6 +1108,36 @@ pub unsafe extern "C" fn duckice_cache_stats(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn duckice_runtime_stats(
+    runtime: *mut DuckIceRuntime,
+    out_runtime: *mut crate::abi::RuntimeStats,
+    out_last_query: *mut crate::abi::RuntimeStats,
+    err: *mut *mut Error,
+) -> u32 {
+    unsafe { initialize_error_output(err) };
+    if runtime.is_null() || out_runtime.is_null() || out_last_query.is_null() {
+        return error_status(
+            err,
+            ScanError::internal("runtime and runtime stats output pointers are required"),
+        );
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let runtime = unsafe { &*runtime };
+        let (rt, last) = runtime.transport.stats_snapshot();
+        unsafe {
+            *out_runtime = rt.into();
+            *out_last_query = last.into();
+        }
+        Ok::<_, ScanError>(())
+    }));
+    match result {
+        Ok(Ok(())) => crate::abi::STATUS_OK,
+        Ok(Err(error)) => error_status(err, error),
+        Err(_) => error_status(err, ScanError::internal("panic reading runtime stats")),
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn duckice_cache_clear(
     runtime: *mut DuckIceRuntime,
     cache_dir: crate::abi::Bytes,
@@ -1194,6 +1228,9 @@ mod tests {
             meta_cache_bytes: 0,
             cache_dir: empty_bytes(),
             cache_max_bytes: 0,
+            max_in_flight_requests: 0,
+            request_timeout_sec: 0,
+            request_max_retries: 0,
         }
     }
 

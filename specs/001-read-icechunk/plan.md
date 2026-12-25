@@ -61,9 +61,9 @@ C++ 持有 DuckDB 客户端上下文与输出向量。通过窄 C ABI 传递长�
 
 ## 执行预算与取消验收
 
-每个数据库实例共享一个受限 Tokio runtime（`worker_threads = available_parallelism().clamp(2, 4)`），最多 8 个实际网络请求并发许可，包含依赖内部拆分和重试。目录并发最多 4。GFS 四维路径每执行至多 2 个解码任务（`MAX_DECODE_TASKS = 2`）；WN3 统计层流式解码使用独立信号量（`available_parallelism().clamp(2, 8)`），且 `max_blocking_threads = max_streaming_decode_tasks + 4`，确保 DNS、清单和区域成员计算不会被 Zstd 解码饿死。每执行至多 2 批输出，掩膜和任务表合计 64 MiB，变量解码与缓冲合计 128 MiB。另按 [几何输入预算](contracts/sql-interface.md#几何输入预算) 预检。分配前检查，超限拒绝调度并报 resource。统计预报的任务表预算包含各变量的压缩层元数据表。统计预报按时效顺序连续流式输出（无 24 时效窗屏障），每批结果通过 `BudgetLease` 绑定 128 MiB 预算并在 `duckice_release_batch` 释放时立即归还，允许在批次 0 尚未释放时继续预取后续时效。
+每个数据库实例共享一个受限 Tokio runtime（`worker_threads = available_parallelism().clamp(2, 4)`），HTTPS 实际网络请求并发许可默认 8，可通过 `GLOBAL` 选项 `duckice_max_in_flight_requests` 动态配置（范围 `1..=64`），包含依赖内部拆分和重试，并联动控制 WN3 统计层并发任务数。STAC 目录子请求并发上限为 `min(4, duckice_max_in_flight_requests)`。GFS 四维路径每执行至多 2 个解码任务（`MAX_DECODE_TASKS = 2`）；WN3 统计层流式解码使用独立信号量（`available_parallelism().clamp(2, 8)`），且 `max_blocking_threads = max_streaming_decode_tasks + 4`，确保 DNS、清单和区域成员计算不会被 Zstd 解码饿死。每执行至多 2 批输出，掩膜和任务表合计 64 MiB，变量解码与缓冲合计 128 MiB。另按 [几何输入预算](contracts/sql-interface.md#几何输入预算) 预检。分配前检查，超限拒绝调度并报 resource。统计预报的任务表预算包含各变量的压缩层元数据表。统计预报按时效顺序连续流式输出（无 24 时效窗屏障），每批结果通过 `BudgetLease` 绑定 128 MiB 预算并在 `duckice_release_batch` 释放时立即归还，允许在批次 0 尚未释放时继续预取后续时效。
 
-单次请求总超时 30 秒，目录请求总超时 10 秒，均包含连接至响应体读取结束。每次执行默认总截止 5 分钟，读取函数支持 [按查询设置执行超时](../002-batch-points-multivariable/contracts/sql-interface.md#执行超时)。测量模式关闭全部重试。内存预算不等于进程 RSS 上限。
+单次请求超时默认 120 秒，可通过 `duckice_request_timeout_sec` 配置（范围 `1..=86400`），将建连/等待响应头超时与流式响应读取空闲超时分离：每次收到非空数据块重置空闲计时，调用侧解码等待与 Zstd 解压不消耗请求空闲超时，并同时应用于对象存储、WN3 与 STAC 目录请求。每次执行默认总截止 5 分钟，读取函数支持 [按查询设置执行超时](../002-batch-points-multivariable/contracts/sql-interface.md#执行超时) 封顶所有单次请求与退避等待。WN3 虚拟层与原生层流式读取在瞬时网络故障下默认最多指数退避重试 2 次（可通过 `duckice_request_max_retries` 在 `0..=10` 调整，重置解码状态且不重复扣减大窗口/瓦片预算）。测量模式（`test_mode` / `test-probes`）强制关闭全部重试（含 `object_store` 与 WN3 虚拟/原生层）。内存预算不等于进程 RSS 上限。
 
 下列时间是本地受控验收初值，使用同一进程的单调时钟。覆盖仓库打开、慢 Range、目录并发、已开始解码和队列已满。生产环境不承诺强制终止不可中断的第三方调用。
 

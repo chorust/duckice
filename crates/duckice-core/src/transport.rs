@@ -39,16 +39,87 @@ use object_store::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::Notify,
     time::{sleep_until, Instant, Sleep},
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-const MAX_IN_FLIGHT_REQUESTS: usize = 8;
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_EXECUTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const MIN_MAX_IN_FLIGHT_REQUESTS: usize = 1;
+pub const DEFAULT_MAX_IN_FLIGHT_REQUESTS: usize = 8;
+pub const MAX_MAX_IN_FLIGHT_REQUESTS: usize = 64;
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_EXECUTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_REQUEST_MAX_RETRIES: usize = 2;
+pub const MAX_REQUEST_MAX_RETRIES: usize = 10;
+const WN3_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const WN3_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Snapshot of transport and decode-wait observability counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportStats {
+    pub peak_in_flight_requests: u64,
+    pub request_timeout_count: u64,
+    pub request_retry_count: u64,
+    pub max_request_duration_ms: u64,
+    pub decode_wait_ms: u64,
+    pub network_read_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct RuntimeMetrics {
+    peak_in_flight_requests: AtomicU64,
+    request_timeout_count: AtomicU64,
+    request_retry_count: AtomicU64,
+    max_request_duration_us: AtomicU64,
+    decode_wait_us: AtomicU64,
+    network_read_us: AtomicU64,
+}
+
+impl RuntimeMetrics {
+    fn record_peak_in_flight(&self, active: usize) {
+        self.peak_in_flight_requests
+            .fetch_max(active as u64, Ordering::AcqRel);
+    }
+
+    fn record_timeout(&self) {
+        self.request_timeout_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_retry(&self) {
+        self.request_retry_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_request_duration_us(&self, elapsed_us: u64) {
+        self.max_request_duration_us
+            .fetch_max(elapsed_us, Ordering::AcqRel);
+    }
+
+    fn record_decode_wait_us(&self, elapsed_us: u64) {
+        self.decode_wait_us.fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+
+    fn record_network_read_us(&self, elapsed_us: u64) {
+        self.network_read_us
+            .fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> TransportStats {
+        TransportStats {
+            peak_in_flight_requests: self.peak_in_flight_requests.load(Ordering::Acquire),
+            request_timeout_count: self.request_timeout_count.load(Ordering::Relaxed),
+            request_retry_count: self.request_retry_count.load(Ordering::Relaxed),
+            max_request_duration_ms: self.max_request_duration_us.load(Ordering::Acquire) / 1000,
+            decode_wait_ms: self.decode_wait_us.load(Ordering::Relaxed) / 1000,
+            network_read_ms: self.network_read_us.load(Ordering::Relaxed) / 1000,
+        }
+    }
+}
+
+fn duration_us(duration: Duration) -> u64 {
+    duration.as_micros().min(u64::MAX as u128) as u64
+}
 
 /// Runtime-wide network limits shared by every query in one database runtime.
 /// Construct one instance per database/runtime and reuse it for its executions.
@@ -59,11 +130,32 @@ pub struct TransportRuntime {
 impl fmt::Debug for TransportRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransportRuntime")
-            .field("max_in_flight_requests", &MAX_IN_FLIGHT_REQUESTS)
+            .field("max_in_flight_requests", &lock(&self.inner.limiter).runtime_limit)
             .field("test_mode", &self.inner.test_mode)
             .field("request_timeout", &self.inner.request_timeout)
             .field("execution_timeout", &self.inner.execution_timeout)
+            .field("request_max_retries", &self.inner.request_max_retries)
             .finish_non_exhaustive()
+    }
+}
+
+/// Per-execution transport limits passed to [`TransportRuntime::start_execution_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionOptions {
+    pub request_timeout: Duration,
+    pub execution_timeout: Duration,
+    pub max_in_flight_requests: usize,
+    pub request_max_retries: usize,
+}
+
+impl Default for ExecutionOptions {
+    fn default() -> Self {
+        Self {
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            execution_timeout: DEFAULT_EXECUTION_TIMEOUT,
+            max_in_flight_requests: DEFAULT_MAX_IN_FLIGHT_REQUESTS,
+            request_max_retries: DEFAULT_REQUEST_MAX_RETRIES,
+        }
     }
 }
 
@@ -72,8 +164,10 @@ impl fmt::Debug for TransportRuntime {
 #[derive(Clone)]
 pub struct TransportConfig {
     pub test_mode: bool,
+    pub max_in_flight_requests: usize,
     pub request_timeout: Duration,
     pub execution_timeout: Duration,
+    pub request_max_retries: usize,
     pub trusted_ca_pem: Option<Vec<u8>>,
 }
 
@@ -81,8 +175,10 @@ impl fmt::Debug for TransportConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransportConfig")
             .field("test_mode", &self.test_mode)
+            .field("max_in_flight_requests", &self.max_in_flight_requests)
             .field("request_timeout", &self.request_timeout)
             .field("execution_timeout", &self.execution_timeout)
+            .field("request_max_retries", &self.request_max_retries)
             .field(
                 "trusted_ca_pem",
                 &self.trusted_ca_pem.as_ref().map(|_| "<redacted>"),
@@ -95,8 +191,10 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             test_mode: false,
+            max_in_flight_requests: DEFAULT_MAX_IN_FLIGHT_REQUESTS,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             execution_timeout: DEFAULT_EXECUTION_TIMEOUT,
+            request_max_retries: DEFAULT_REQUEST_MAX_RETRIES,
             trusted_ca_pem: None,
         }
     }
@@ -108,14 +206,15 @@ impl TransportConfig {
     pub fn for_tests(trusted_ca_pem: Vec<u8>) -> Self {
         Self {
             test_mode: true,
+            request_max_retries: 0,
             trusted_ca_pem: Some(trusted_ca_pem),
             ..Self::default()
         }
     }
 }
 
-/// Per-query cancellation and deadline state. The runtime semaphore is shared;
-/// this state is attached to the query's serialized Icechunk backend.
+/// Per-query cancellation and deadline state. The runtime concurrency limiter
+/// is shared; this state is attached to the query's serialized Icechunk backend.
 #[derive(Clone)]
 pub struct ExecutionContext {
     inner: Arc<ExecutionState>,
@@ -125,6 +224,9 @@ impl fmt::Debug for ExecutionContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExecutionContext")
             .field("cancelled", &self.inner.cancellation.is_cancelled())
+            .field("max_in_flight_requests", &self.inner.max_in_flight_requests)
+            .field("request_timeout", &self.inner.request_timeout)
+            .field("request_max_retries", &self.inner.request_max_retries)
             .field("deadline", &self.inner.deadline)
             .field("last_dispatch_sequence", &self.last_dispatch_sequence())
             .field("t1", &self.t1())
@@ -133,78 +235,174 @@ impl fmt::Debug for ExecutionContext {
 }
 
 impl TransportRuntime {
-    /// Create the shared, max-eight request limiter for one database runtime.
+    /// Create the shared, dynamically configurable request limiter for one database runtime.
     pub fn new(config: TransportConfig) -> Result<Self, TransportError> {
         if config.request_timeout.is_zero() || config.execution_timeout.is_zero() {
             return Err(TransportError::InvalidTimeout);
+        }
+        if !(MIN_MAX_IN_FLIGHT_REQUESTS..=MAX_MAX_IN_FLIGHT_REQUESTS)
+            .contains(&config.max_in_flight_requests)
+        {
+            return Err(TransportError::InvalidConcurrency);
+        }
+        if config.request_max_retries > MAX_REQUEST_MAX_RETRIES {
+            return Err(TransportError::InvalidRetryCount);
         }
         if let Some(ca) = &config.trusted_ca_pem {
             if reqwest::Certificate::from_pem_bundle(ca).is_err() {
                 return Err(TransportError::InvalidTrustedCa);
             }
         }
-        let meta_client =
-            build_reqwest_client(config.test_mode, config.trusted_ca_pem.as_deref(), false, 16)?;
+        let meta_client = build_reqwest_client(
+            config.test_mode,
+            config.trusted_ca_pem.as_deref(),
+            false,
+            MAX_MAX_IN_FLIGHT_REQUESTS.max(16),
+        )?;
         let wn3_data_client = build_reqwest_client(
             config.test_mode,
             config.trusted_ca_pem.as_deref(),
             true,
-            MAX_IN_FLIGHT_REQUESTS,
+            MAX_MAX_IN_FLIGHT_REQUESTS,
         )?;
         let id = allocate_id();
         let inner = Arc::new(RuntimeState {
             id,
-            semaphore: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            limiter: Mutex::new(LimiterState {
+                active: 0,
+                runtime_limit: config.max_in_flight_requests,
+            }),
+            limiter_notify: Notify::new(),
             test_mode: config.test_mode,
+            default_max_in_flight: config.max_in_flight_requests,
             request_timeout: config.request_timeout,
             execution_timeout: config.execution_timeout,
+            request_max_retries: if config.test_mode {
+                0
+            } else {
+                config.request_max_retries
+            },
             trusted_ca_pem: config.trusted_ca_pem.map(Arc::new),
             meta_client,
             wn3_data_client,
+            metrics: Arc::new(RuntimeMetrics::default()),
+            last_query: Mutex::new(None),
         });
         registry_lock().runtimes.insert(id, Arc::downgrade(&inner));
         Ok(Self { inner })
     }
 
-    /// Start one execution under this runtime's configured deadline.
+    /// Start one execution under this runtime's configured defaults.
     pub fn start_execution(&self) -> Result<ExecutionContext, TransportError> {
-        self.start_execution_with_request_timeout(self.inner.request_timeout)
+        self.start_execution_inner(
+            ExecutionOptions {
+                request_timeout: self.inner.request_timeout,
+                execution_timeout: self.inner.execution_timeout,
+                max_in_flight_requests: self.inner.default_max_in_flight,
+                request_max_retries: self.inner.request_max_retries,
+            },
+            false,
+        )
     }
 
     /// Start one execution with an explicit per-request timeout while still
-    /// sharing this runtime's concurrency semaphore and TLS configuration.
+    /// sharing this runtime's concurrency limiter and TLS configuration.
     pub fn start_execution_with_request_timeout(
         &self,
         request_timeout: Duration,
     ) -> Result<ExecutionContext, TransportError> {
-        self.start_execution_with_timeouts(request_timeout, self.inner.execution_timeout)
+        self.start_execution_inner(
+            ExecutionOptions {
+                request_timeout,
+                execution_timeout: self.inner.execution_timeout,
+                max_in_flight_requests: self.inner.default_max_in_flight,
+                request_max_retries: self.inner.request_max_retries,
+            },
+            false,
+        )
     }
 
     /// Start one execution with explicit per-request and overall timeouts while
-    /// sharing this runtime's concurrency semaphore and TLS configuration.
+    /// sharing this runtime's concurrency limiter and TLS configuration.
     pub fn start_execution_with_timeouts(
         &self,
         request_timeout: Duration,
         execution_timeout: Duration,
     ) -> Result<ExecutionContext, TransportError> {
-        if request_timeout.is_zero() || execution_timeout.is_zero() {
+        self.start_execution_inner(
+            ExecutionOptions {
+                request_timeout,
+                execution_timeout,
+                max_in_flight_requests: self.inner.default_max_in_flight,
+                request_max_retries: self.inner.request_max_retries,
+            },
+            false,
+        )
+    }
+
+    /// Start one execution with explicit timeouts, concurrency cap, and retry
+    /// budget. Updates the runtime's shared concurrency limit to match the live
+    /// global configuration.
+    pub fn start_execution_with_options(
+        &self,
+        options: ExecutionOptions,
+    ) -> Result<ExecutionContext, TransportError> {
+        self.start_execution_inner(options, true)
+    }
+
+    fn start_execution_inner(
+        &self,
+        options: ExecutionOptions,
+        update_runtime_limit: bool,
+    ) -> Result<ExecutionContext, TransportError> {
+        if options.request_timeout.is_zero() || options.execution_timeout.is_zero() {
             return Err(TransportError::InvalidTimeout);
         }
+        if !(MIN_MAX_IN_FLIGHT_REQUESTS..=MAX_MAX_IN_FLIGHT_REQUESTS)
+            .contains(&options.max_in_flight_requests)
+        {
+            return Err(TransportError::InvalidConcurrency);
+        }
+        if options.request_max_retries > MAX_REQUEST_MAX_RETRIES {
+            return Err(TransportError::InvalidRetryCount);
+        }
+        let effective_max_retries = if self.inner.test_mode {
+            0
+        } else {
+            options.request_max_retries
+        };
         let deadline = Instant::now()
-            .checked_add(execution_timeout)
+            .checked_add(options.execution_timeout)
             .ok_or(TransportError::InvalidTimeout)?;
+        if update_runtime_limit {
+            let notify = {
+                let mut limiter = lock(&self.inner.limiter);
+                let raised = options.max_in_flight_requests > limiter.runtime_limit;
+                limiter.runtime_limit = options.max_in_flight_requests;
+                raised
+            };
+            if notify {
+                self.inner.limiter_notify.notify_waiters();
+            }
+        }
         let id = allocate_id();
+        let metrics = Arc::new(RuntimeMetrics::default());
         let inner = Arc::new(ExecutionState {
             id,
             runtime: Arc::clone(&self.inner),
             cancellation: CancellationToken::new(),
-            request_timeout,
-            execution_timeout,
+            max_in_flight_requests: options.max_in_flight_requests,
+            request_timeout: options.request_timeout,
+            execution_timeout: options.execution_timeout,
+            request_max_retries: effective_max_retries,
             deadline,
             dispatch: Mutex::new(DispatchState::default()),
             last_sequence: AtomicU64::new(0),
+            active_requests: AtomicU64::new(0),
+            metrics: Arc::clone(&metrics),
             object_cache: Mutex::new(None),
         });
+        *lock(&self.inner.last_query) = Some(metrics);
         let mut registry = registry_lock();
         registry.executions.insert(id, Arc::downgrade(&inner));
         registry.prune();
@@ -213,7 +411,17 @@ impl TransportRuntime {
 
     /// Number of currently admitted HTTP requests across this runtime.
     pub fn active_requests(&self) -> usize {
-        MAX_IN_FLIGHT_REQUESTS - self.inner.semaphore.available_permits()
+        lock(&self.inner.limiter).active
+    }
+
+    /// Runtime-wide cumulative/peak stats and the most recent execution's stats.
+    pub fn stats_snapshot(&self) -> (TransportStats, TransportStats) {
+        let runtime_stats = self.inner.metrics.snapshot();
+        let last_query_stats = lock(&self.inner.last_query)
+            .as_ref()
+            .map(|metrics| metrics.snapshot())
+            .unwrap_or_default();
+        (runtime_stats, last_query_stats)
     }
 }
 
@@ -239,8 +447,38 @@ impl ExecutionContext {
         self.inner.cancellation.clone()
     }
 
+    pub fn max_in_flight_requests(&self) -> usize {
+        self.inner.max_in_flight_requests
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        self.inner.request_timeout
+    }
+
+    pub fn request_max_retries(&self) -> usize {
+        self.inner.request_max_retries
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.inner.deadline
+    }
+
     pub fn last_dispatch_sequence(&self) -> u64 {
         self.inner.last_sequence.load(Ordering::Acquire)
+    }
+
+    pub fn stats_snapshot(&self) -> TransportStats {
+        self.inner.metrics.snapshot()
+    }
+
+    pub fn record_retry(&self) {
+        self.inner.metrics.record_retry();
+        self.inner.runtime.metrics.record_retry();
+    }
+
+    pub fn record_decode_wait_us(&self, elapsed_us: u64) {
+        self.inner.metrics.record_decode_wait_us(elapsed_us);
+        self.inner.runtime.metrics.record_decode_wait_us(elapsed_us);
     }
 
     pub fn t1(&self) -> Option<Instant> {
@@ -308,13 +546,94 @@ pub(crate) fn validate_wn3_range(range: &std::ops::Range<u64>) -> Result<(), Tra
     Ok(())
 }
 
+/// Compute bounded exponential backoff for retry attempt index (0-based).
+pub(crate) fn wn3_retry_backoff(attempt: usize) -> Duration {
+    let shift = attempt.min(16) as u32;
+    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    WN3_RETRY_INITIAL_BACKOFF
+        .saturating_mul(factor)
+        .min(WN3_RETRY_MAX_BACKOFF)
+}
+
+/// Sleep for `delay` before retrying, aborting immediately on cancellation or
+/// when the execution deadline would be reached first.
+pub(crate) async fn wait_retry_backoff(
+    delay: Duration,
+    execution: &ExecutionContext,
+    external_cancel: Option<&CancellationToken>,
+) -> Result<(), TransportError> {
+    let now = Instant::now();
+    if execution.is_cancelled() || external_cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(TransportError::Cancelled);
+    }
+    if now >= execution.inner.deadline {
+        return Err(TransportError::RequestTimedOut);
+    }
+    let wake = now.checked_add(delay).unwrap_or(execution.inner.deadline);
+    if wake >= execution.inner.deadline {
+        return Err(TransportError::RequestTimedOut);
+    }
+    tokio::select! {
+        biased;
+        _ = execution.inner.cancellation.cancelled() => Err(TransportError::Cancelled),
+        _ = async {
+            if let Some(tok) = external_cancel {
+                tok.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Err(TransportError::Cancelled),
+        _ = sleep_until(execution.inner.deadline) => Err(TransportError::RequestTimedOut),
+        _ = sleep_until(wake) => Ok(()),
+    }
+}
+
+/// Run an async operation with bounded exponential backoff retries on
+/// retryable errors, recording each executed retry attempt in transport stats.
+pub(crate) async fn retry_with_backoff<T, E, F, Fut>(
+    execution: &ExecutionContext,
+    external_cancel: Option<&CancellationToken>,
+    is_retryable: impl Fn(&E) -> bool,
+    map_wait_err: impl Fn(TransportError) -> E,
+    mut op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let max_retries = execution.request_max_retries();
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if is_retryable(&err) && attempt < max_retries => {
+                wait_retry_backoff(wn3_retry_backoff(attempt), execution, external_cancel)
+                    .await
+                    .map_err(&map_wait_err)?;
+                execution.record_retry();
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Streaming HTTP response body for a WN3 virtual chunk. Holds its transport
-/// semaphore permit until EOF, cancellation, timeout, or drop.
+/// request permit until EOF, cancellation, idle timeout, or drop.
+///
+/// The read-idle timer starts when `next_chunk` begins waiting for non-empty
+/// bytes, persists across empty/trailer frames, and resets once non-empty data
+/// is returned so caller-side decode pauses do not eat into the idle budget or
+/// `max_request_duration_ms`.
 pub(crate) struct Wn3ByteStream {
     body: HttpResponseBody,
-    permit: Option<OwnedSemaphorePermit>,
-    cancellation: CancellationToken,
-    deadline: Instant,
+    permit: Option<RequestPermit>,
+    runtime: Arc<RuntimeState>,
+    execution: Arc<ExecutionState>,
+    read_idle_timeout: Duration,
+    execution_deadline: Instant,
+    idle_deadline: Option<(Instant, bool)>,
+    idle_between_reads: Option<Instant>,
     expected_len: u64,
     received: u64,
     finished: bool,
@@ -325,22 +644,41 @@ impl Wn3ByteStream {
         self.expected_len
     }
 
+    fn flush_caller_pause(&mut self) {
+        if let Some(since) = self.idle_between_reads.take() {
+            if let Some(permit) = self.permit.as_mut() {
+                permit.exclude_duration(since.elapsed());
+            }
+        }
+    }
+
     pub(crate) async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
         if self.finished {
             return Ok(None);
         }
+        self.flush_caller_pause();
+        let (idle_deadline, is_request_timeout) = *self.idle_deadline.get_or_insert_with(|| {
+            bounded_request_deadline(self.read_idle_timeout, self.execution_deadline)
+        });
+        let read_started = Instant::now();
         let next = tokio::select! {
             biased;
-            _ = self.cancellation.cancelled() => {
+            _ = self.execution.cancellation.cancelled() => {
+                self.record_read_wait(read_started);
                 self.finish_release();
                 return Err(TransportError::Cancelled);
             }
-            _ = sleep_until(self.deadline) => {
+            _ = sleep_until(idle_deadline) => {
+                self.record_read_wait(read_started);
+                if is_request_timeout {
+                    record_timeout(&self.runtime, &self.execution);
+                }
                 self.finish_release();
                 return Err(TransportError::RequestTimedOut);
             }
             frame = std::future::poll_fn(|cx| Pin::new(&mut self.body).poll_frame(cx)) => frame,
         };
+        self.record_read_wait(read_started);
         match next {
             None => {
                 self.finish_release();
@@ -353,11 +691,16 @@ impl Wn3ByteStream {
                 let Ok(data) = frame.into_data() else {
                     return Ok(Some(Bytes::new()));
                 };
+                if data.is_empty() {
+                    return Ok(Some(Bytes::new()));
+                }
                 if data.len() as u64 > self.expected_len.saturating_sub(self.received) {
                     self.finish_release();
-                    return Err(TransportError::RequestFailed);
+                    return Err(TransportError::ResponseInvalid);
                 }
                 self.received += data.len() as u64;
+                self.idle_deadline = None;
+                self.idle_between_reads = Some(Instant::now());
                 Ok(Some(data))
             }
             Some(Err(_)) => {
@@ -367,14 +710,23 @@ impl Wn3ByteStream {
         }
     }
 
+    fn record_read_wait(&self, started: Instant) {
+        let elapsed_us = duration_us(started.elapsed());
+        self.execution.metrics.record_network_read_us(elapsed_us);
+        self.runtime.metrics.record_network_read_us(elapsed_us);
+    }
+
     fn finish_release(&mut self) {
+        self.flush_caller_pause();
         self.finished = true;
+        self.idle_deadline = None;
         self.permit.take();
     }
 }
 
 impl Drop for Wn3ByteStream {
     fn drop(&mut self) {
+        self.flush_caller_pause();
         self.permit.take();
     }
 }
@@ -391,6 +743,16 @@ pub(crate) async fn open_wn3_chunk_stream(
     open_wn3_range_at(url, range, checksum, execution).await
 }
 
+#[cfg(test)]
+pub(crate) async fn open_wn3_range_for_test(
+    url: &str,
+    range: &std::ops::Range<u64>,
+    checksum: Option<&Checksum>,
+    execution: &ExecutionContext,
+) -> Result<(Wn3ByteStream, (Option<String>, Option<u32>)), TransportError> {
+    open_wn3_range_at(url, range, checksum, execution).await
+}
+
 async fn open_wn3_range_at(
     url: &str,
     range: &std::ops::Range<u64>,
@@ -399,21 +761,14 @@ async fn open_wn3_range_at(
 ) -> Result<(Wn3ByteStream, (Option<String>, Option<u32>)), TransportError> {
     let parsed = validate_https_url(url)?;
     let expected_len = range.end - range.start;
-    let deadline =
-        (Instant::now() + execution.inner.request_timeout).min(execution.inner.deadline);
-    check_execution(&execution.inner, deadline)
+    check_execution(&execution.inner, execution.inner.deadline)
         .map_err(|e| map_transport_http_error(e, execution))?;
 
-    let permit = tokio::select! {
-        biased;
-        _ = execution.inner.cancellation.cancelled() => return Err(TransportError::Cancelled),
-        result = Arc::clone(&execution.inner.runtime.semaphore).acquire_owned() => {
-            result.map_err(|_| TransportError::RequestFailed)?
-        }
-    };
-    let deadline =
-        (Instant::now() + execution.inner.request_timeout).min(execution.inner.deadline);
-    admit(&execution.inner, deadline).map_err(|e| map_transport_http_error(e, execution))?;
+    let permit = acquire_request_permit(&execution.inner.runtime, &execution.inner).await?;
+    let (header_deadline, header_is_request_timeout) =
+        bounded_request_deadline(execution.inner.request_timeout, execution.inner.deadline);
+    admit(&execution.inner, header_deadline)
+        .map_err(|e| map_transport_http_error(e, execution))?;
 
     let mut request = reqwest::Request::new(http::Method::GET, parsed);
     let range_header = format!("bytes={}-{}", range.start, range.end - 1);
@@ -426,14 +781,35 @@ async fn open_wn3_range_at(
         http::HeaderValue::from_static(icechunk_types::user_agent_product()),
     );
 
-    let response = tokio::select! {
+    let req_started = Instant::now();
+    let response_result = tokio::select! {
         biased;
-        _ = execution.inner.cancellation.cancelled() => return Err(TransportError::Cancelled),
-        _ = sleep_until(deadline) => return Err(TransportError::RequestTimedOut),
+        _ = execution.inner.cancellation.cancelled() => Err(TransportError::Cancelled),
+        _ = sleep_until(header_deadline) => {
+            if header_is_request_timeout {
+                record_timeout(&execution.inner.runtime, &execution.inner);
+            }
+            Err(TransportError::RequestTimedOut)
+        }
         result = execution.inner.runtime.wn3_data_client.execute(request) => {
-            result.map_err(|_| TransportError::RequestFailed)?
+            result.map_err(|err| {
+                if err.is_timeout() {
+                    record_timeout(&execution.inner.runtime, &execution.inner);
+                    TransportError::RequestTimedOut
+                } else {
+                    TransportError::RequestFailed
+                }
+            })
         }
     };
+    let req_wait_us = duration_us(req_started.elapsed());
+    execution.inner.metrics.record_network_read_us(req_wait_us);
+    execution
+        .inner
+        .runtime
+        .metrics
+        .record_network_read_us(req_wait_us);
+    let response = response_result?;
 
     let status = response.status();
     if status != http::StatusCode::PARTIAL_CONTENT && status != http::StatusCode::OK {
@@ -444,31 +820,33 @@ async fn open_wn3_range_at(
         let content_range = headers
             .get(http::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-            .ok_or(TransportError::RequestFailed)?;
+            .ok_or(TransportError::ResponseInvalid)?;
         let expected_prefix = format!("bytes {}-{}/", range.start, range.end - 1);
         let Some(total_str) = content_range.strip_prefix(&expected_prefix) else {
-            return Err(TransportError::RequestFailed);
+            return Err(TransportError::ResponseInvalid);
         };
         if total_str != "*" {
-            let total: u64 = total_str.parse().map_err(|_| TransportError::RequestFailed)?;
+            let total: u64 = total_str
+                .parse()
+                .map_err(|_| TransportError::ResponseInvalid)?;
             if total < range.end {
-                return Err(TransportError::RequestFailed);
+                return Err(TransportError::ResponseInvalid);
             }
         }
     } else if range.start != 0 {
-        return Err(TransportError::RequestFailed);
+        return Err(TransportError::ResponseInvalid);
     }
     if let Some(cl) = headers.get(http::header::CONTENT_LENGTH) {
         let len: u64 = cl
             .to_str()
             .ok()
             .and_then(|s| s.parse().ok())
-            .ok_or(TransportError::RequestFailed)?;
+            .ok_or(TransportError::ResponseInvalid)?;
         if len != expected_len {
-            return Err(TransportError::RequestFailed);
+            return Err(TransportError::ResponseInvalid);
         }
     } else if status == http::StatusCode::OK {
-        return Err(TransportError::RequestFailed);
+        return Err(TransportError::ResponseInvalid);
     }
 
     let etag = headers
@@ -490,8 +868,12 @@ async fn open_wn3_range_at(
         Wn3ByteStream {
             body,
             permit: Some(permit),
-            cancellation: execution.inner.cancellation.clone(),
-            deadline,
+            runtime: Arc::clone(&execution.inner.runtime),
+            execution: Arc::clone(&execution.inner),
+            read_idle_timeout: execution.inner.request_timeout,
+            execution_deadline: execution.inner.deadline,
+            idle_deadline: None,
+            idle_between_reads: Some(Instant::now()),
             expected_len,
             received: 0,
             finished: false,
@@ -517,7 +899,7 @@ fn validate_wn3_checksum(
     if valid {
         Ok(())
     } else {
-        Err(TransportError::RequestFailed)
+        Err(TransportError::ResponseInvalid)
     }
 }
 
@@ -656,7 +1038,7 @@ async fn fetch_wn3_split_at(
     execution: &ExecutionContext,
 ) -> Result<Bytes, TransportError> {
     let total_len = (range.end - range.start) as usize;
-    let part_cap = max_parts.clamp(1, MAX_IN_FLIGHT_REQUESTS) as u16;
+    let part_cap = max_parts.clamp(1, execution.max_in_flight_requests()) as u16;
     let parts: Vec<_> = icechunk::storage::split_in_multiple_equal_requests(
         range,
         (total_len as u64).div_ceil(part_cap as u64).max(1),
@@ -664,12 +1046,22 @@ async fn fetch_wn3_split_at(
     )
     .collect();
     if parts.len() == 1 {
-        let (mut stream, _) = open_wn3_range_at(url, &parts[0], checksum, execution).await?;
-        let mut buf = Vec::with_capacity(total_len);
-        while let Some(chunk) = stream.next_chunk().await? {
-            buf.extend_from_slice(&chunk);
-        }
-        return Ok(Bytes::from(buf));
+        let part = &parts[0];
+        return retry_with_backoff(
+            execution,
+            None,
+            TransportError::is_retryable,
+            |err| err,
+            || async move {
+                let mut buf = Vec::with_capacity(total_len);
+                let (mut stream, _) = open_wn3_range_at(url, part, checksum, execution).await?;
+                while let Some(chunk) = stream.next_chunk().await? {
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(Bytes::from(buf))
+            },
+        )
+        .await;
     }
 
     let shared = Arc::new(DisjointUninitBuf::new(total_len));
@@ -682,22 +1074,38 @@ async fn fetch_wn3_split_at(
         let checksum_part = checksum_owned.clone();
         let shared = Arc::clone(&shared);
         join_set.spawn(async move {
-            let (mut stream, version) =
-                open_wn3_range_at(&url, &part, checksum_part.as_ref(), &execution).await?;
-            let mut cursor = 0usize;
             let expected = (part.end - part.start) as usize;
-            while let Some(chunk) = stream.next_chunk().await? {
-                if chunk.len() > expected - cursor {
-                    return Err(TransportError::RequestFailed);
-                }
-                // SAFETY: `offset..offset+expected` is exclusively assigned to this task.
-                unsafe { shared.write_disjoint(offset + cursor, &chunk) };
-                cursor += chunk.len();
-            }
-            if cursor != expected {
-                return Err(TransportError::RequestFailed);
-            }
-            Ok::<_, TransportError>(version)
+            retry_with_backoff(
+                &execution,
+                None,
+                TransportError::is_retryable,
+                |err| err,
+                || {
+                    let url = url.as_str();
+                    let part = part.clone();
+                    let execution = &execution;
+                    let checksum_part = checksum_part.as_ref();
+                    let shared = &shared;
+                    async move {
+                        let (mut stream, version) =
+                            open_wn3_range_at(url, &part, checksum_part, execution).await?;
+                        let mut cursor = 0usize;
+                        while let Some(chunk) = stream.next_chunk().await? {
+                            if chunk.len() > expected - cursor {
+                                return Err(TransportError::ResponseInvalid);
+                            }
+                            // SAFETY: `offset..offset+expected` is exclusively assigned to this task.
+                            unsafe { shared.write_disjoint(offset + cursor, &chunk) };
+                            cursor += chunk.len();
+                        }
+                        if cursor != expected {
+                            return Err(TransportError::RequestFailed);
+                        }
+                        Ok(version)
+                    }
+                },
+            )
+            .await
         });
     }
 
@@ -716,7 +1124,7 @@ async fn fetch_wn3_split_at(
         if let Some(previous) = &version {
             if current.0.is_none() || previous != &current {
                 join_set.shutdown().await;
-                return Err(TransportError::RequestFailed);
+                return Err(TransportError::ResponseInvalid);
             }
         } else {
             version = Some(current);
@@ -865,20 +1273,137 @@ impl ObjectStoreBackend for InstrumentedHttpsBackend {
 }
 
 #[derive(Debug)]
+struct LimiterState {
+    active: usize,
+    runtime_limit: usize,
+}
+
+struct RequestPermit {
+    runtime: Arc<RuntimeState>,
+    execution: Arc<ExecutionState>,
+    started: Instant,
+    excluded_us: u64,
+}
+
+impl RequestPermit {
+    fn exclude_duration(&mut self, elapsed: Duration) {
+        self.excluded_us = self.excluded_us.saturating_add(duration_us(elapsed));
+    }
+}
+
+impl Drop for RequestPermit {
+    fn drop(&mut self) {
+        let elapsed_us = duration_us(self.started.elapsed()).saturating_sub(self.excluded_us);
+        self.execution
+            .metrics
+            .record_request_duration_us(elapsed_us);
+        self.runtime.metrics.record_request_duration_us(elapsed_us);
+        self.execution
+            .active_requests
+            .fetch_sub(1, Ordering::AcqRel);
+        {
+            let mut limiter = lock(&self.runtime.limiter);
+            debug_assert!(limiter.active > 0);
+            limiter.active = limiter.active.saturating_sub(1);
+        }
+        self.runtime.limiter_notify.notify_waiters();
+    }
+}
+
+/// Compute `min(now + request_timeout, execution_deadline)` together with
+/// whether the per-request timer (rather than the overall execution deadline)
+/// is the limiting deadline.
+fn bounded_request_deadline(
+    request_timeout: Duration,
+    execution_deadline: Instant,
+) -> (Instant, bool) {
+    let req_deadline = Instant::now()
+        .checked_add(request_timeout)
+        .unwrap_or(execution_deadline);
+    if req_deadline <= execution_deadline {
+        (req_deadline, true)
+    } else {
+        (execution_deadline, false)
+    }
+}
+
+fn record_timeout(runtime: &RuntimeState, execution: &ExecutionState) {
+    execution.metrics.record_timeout();
+    runtime.metrics.record_timeout();
+}
+
+async fn acquire_request_permit(
+    runtime: &Arc<RuntimeState>,
+    execution: &Arc<ExecutionState>,
+) -> Result<RequestPermit, TransportError> {
+    loop {
+        if execution.cancellation.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        if Instant::now() >= execution.deadline {
+            return Err(TransportError::RequestTimedOut);
+        }
+        let notified = runtime.limiter_notify.notified();
+        tokio::pin!(notified);
+        {
+            let mut limiter = lock(&runtime.limiter);
+            if execution.cancellation.is_cancelled() {
+                return Err(TransportError::Cancelled);
+            }
+            if Instant::now() >= execution.deadline {
+                return Err(TransportError::RequestTimedOut);
+            }
+            let effective_limit = limiter.runtime_limit.min(execution.max_in_flight_requests);
+            let exec_active = execution.active_requests.load(Ordering::Acquire) as usize;
+            if limiter.active < effective_limit && exec_active < execution.max_in_flight_requests {
+                limiter.active += 1;
+                let runtime_active = limiter.active;
+                let exec_now = execution.active_requests.fetch_add(1, Ordering::AcqRel) + 1;
+                drop(limiter);
+                runtime.metrics.record_peak_in_flight(runtime_active);
+                execution.metrics.record_peak_in_flight(exec_now as usize);
+                return Ok(RequestPermit {
+                    runtime: Arc::clone(runtime),
+                    execution: Arc::clone(execution),
+                    started: Instant::now(),
+                    excluded_us: 0,
+                });
+            }
+            // Register the waiter while still holding the limiter mutex so no
+            // concurrent release or limit increase can be missed.
+            notified.as_mut().enable();
+        }
+        tokio::select! {
+            biased;
+            _ = execution.cancellation.cancelled() => return Err(TransportError::Cancelled),
+            _ = sleep_until(execution.deadline) => {
+                return Err(TransportError::RequestTimedOut);
+            }
+            _ = &mut notified => {}
+        }
+    }
+}
+
+#[derive(Debug)]
 struct RuntimeState {
     id: u64,
-    semaphore: Arc<Semaphore>,
+    limiter: Mutex<LimiterState>,
+    limiter_notify: Notify,
     test_mode: bool,
+    default_max_in_flight: usize,
     request_timeout: Duration,
     execution_timeout: Duration,
+    request_max_retries: usize,
     #[allow(dead_code)]
     trusted_ca_pem: Option<Arc<Vec<u8>>>,
     /// Shared pool for repository metadata, R2/S3, STAC, and GFS reads (default H2;
     /// never enables `http2_adaptive_window` to avoid Cloudflare TLS resets).
     meta_client: reqwest::Client,
-    /// Shared pool for WN3 chunk transfers: HTTP/1.1 keep-alive with 8 idle
-    /// connections avoids single-socket H2 cwnd throttling over high-RTT links.
+    /// Shared pool for WN3 chunk transfers: HTTP/1.1 keep-alive connections
+    /// avoid single-socket H2 cwnd throttling over high-RTT links.
     wn3_data_client: reqwest::Client,
+    metrics: Arc<RuntimeMetrics>,
+    last_query: Mutex<Option<Arc<RuntimeMetrics>>>,
 }
 
 #[derive(Debug)]
@@ -886,11 +1411,15 @@ struct ExecutionState {
     id: u64,
     runtime: Arc<RuntimeState>,
     cancellation: CancellationToken,
+    max_in_flight_requests: usize,
     request_timeout: Duration,
     execution_timeout: Duration,
+    request_max_retries: usize,
     deadline: Instant,
     dispatch: Mutex<DispatchState>,
     last_sequence: AtomicU64,
+    active_requests: AtomicU64,
+    metrics: Arc<RuntimeMetrics>,
     object_cache: Mutex<Option<crate::cache::ObjectCachePolicy>>,
 }
 
@@ -1008,7 +1537,7 @@ fn build_reqwest_client(
     if http1_only {
         builder = builder.http1_only();
     }
-    if test_mode {
+    if test_mode || (cfg!(test) && trusted_ca_pem.is_some()) {
         builder = builder.no_proxy();
     }
     if let Some(pem) = trusted_ca_pem {
@@ -1045,8 +1574,17 @@ impl HttpConnector for InstrumentedConnector {
             inner,
             runtime: Arc::clone(&self.runtime),
             execution: Arc::clone(&self.execution),
+            pending_retries: Mutex::new(HashMap::new()),
         }))
     }
+}
+
+type RetryRequestKey = (http::Method, String, Option<String>);
+
+fn is_retryable_http_status(status: http::StatusCode) -> bool {
+    (status.is_server_error() && status != http::StatusCode::NOT_IMPLEMENTED)
+        || status == http::StatusCode::TOO_MANY_REQUESTS
+        || status == http::StatusCode::REQUEST_TIMEOUT
 }
 
 #[derive(Debug)]
@@ -1054,14 +1592,13 @@ struct InstrumentedService {
     inner: HttpClient,
     runtime: Arc<RuntimeState>,
     execution: Arc<ExecutionState>,
+    pending_retries: Mutex<HashMap<RetryRequestKey, usize>>,
 }
 
 #[async_trait]
 impl HttpService for InstrumentedService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let deadline =
-            (Instant::now() + self.execution.request_timeout).min(self.execution.deadline);
-        check_execution(&self.execution, deadline)?;
+        check_execution(&self.execution, self.execution.deadline)?;
         validate_request_uri(&request)?;
 
         let cache_policy = lock(&self.execution.object_cache).clone();
@@ -1095,43 +1632,89 @@ impl HttpService for InstrumentedService {
             }
         }
 
-        // Waiting for a permit must not consume the request's own timeout
-        // budget: the deadline is re-armed after admission so a queued request
-        // still receives its full 30 s (bounded by the execution deadline).
-        let permit = tokio::select! {
-            biased;
-            _ = self.execution.cancellation.cancelled() => {
-                return Err(cancelled_error());
+        let retry_key = (!self.runtime.test_mode).then(|| {
+            (
+                request.method().clone(),
+                request.uri().to_string(),
+                request
+                    .headers()
+                    .get(http::header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            )
+        });
+        if let Some(key) = &retry_key {
+            let mut pending = lock(&self.pending_retries);
+            if let Some(count) = pending.get_mut(key) {
+                if *count > 0 {
+                    *count -= 1;
+                    if *count == 0 {
+                        pending.remove(key);
+                    }
+                    drop(pending);
+                    self.execution.metrics.record_retry();
+                    self.runtime.metrics.record_retry();
+                }
             }
-            result = Arc::clone(&self.runtime.semaphore).acquire_owned() => {
-                result.map_err(|_| service_error(HttpErrorKind::Unknown, "HTTPS request admission failed"))?
-            }
-        };
-        let deadline =
-            (Instant::now() + self.execution.request_timeout).min(self.execution.deadline);
+        }
+
+        // Waiting for a permit must not consume the request's own connect/header
+        // timeout budget: the deadline is re-armed after admission so a queued
+        // request still receives its full request_timeout (bounded by execution deadline).
+        let permit = acquire_request_permit(&self.runtime, &self.execution)
+            .await
+            .map_err(|err| match err {
+                TransportError::Cancelled => cancelled_error(),
+                TransportError::RequestTimedOut => timeout_error(),
+                _ => service_error(HttpErrorKind::Unknown, "HTTPS request admission failed"),
+            })?;
+        let (header_deadline, header_is_request_timeout) =
+            bounded_request_deadline(self.execution.request_timeout, self.execution.deadline);
 
         // This lock is shared with cancel(): a request is sequenced either
         // before t1 or rejected after t1, at the HttpService dispatch boundary.
-        let _dispatch_sequence = admit(&self.execution, deadline)?;
-        let response = tokio::select! {
+        let _dispatch_sequence = admit(&self.execution, header_deadline)?;
+        let req_started = Instant::now();
+        let response_result = tokio::select! {
             biased;
             _ = self.execution.cancellation.cancelled() => {
-                return Err(cancelled_error());
+                Err(cancelled_error())
             }
-            _ = sleep_until(deadline) => {
-                return Err(timeout_error());
+            _ = sleep_until(header_deadline) => {
+                if header_is_request_timeout {
+                    record_timeout(&self.runtime, &self.execution);
+                }
+                Err(timeout_error())
             }
             result = self.inner.execute(request) => {
-                result.map_err(|_| service_error(HttpErrorKind::Request, "HTTPS request failed"))?
+                result.map_err(|_| service_error(HttpErrorKind::Request, "HTTPS request failed"))
             }
         };
+        let req_wait_us = duration_us(req_started.elapsed());
+        self.execution.metrics.record_network_read_us(req_wait_us);
+        self.runtime.metrics.record_network_read_us(req_wait_us);
+        if let Some(key) = retry_key {
+            let will_retry = match &response_result {
+                Err(err) => {
+                    err.kind() != HttpErrorKind::Interrupted
+                        && Instant::now() < self.execution.deadline
+                }
+                Ok(resp) => is_retryable_http_status(resp.status()),
+            };
+            if will_retry {
+                *lock(&self.pending_retries).entry(key).or_insert(0) += 1;
+            }
+        }
+        let response = response_result?;
 
         let (parts, body) = response.into_parts();
         let timed = TimedResponseBody::new(
             body,
             permit,
-            self.execution.cancellation.clone(),
-            deadline,
+            Arc::clone(&self.runtime),
+            Arc::clone(&self.execution),
+            self.execution.request_timeout,
+            self.execution.deadline,
         );
         if let (Some(policy), Some(key)) = (cache_policy, cache_key) {
             let status = parts.status.as_u16();
@@ -1371,19 +1954,38 @@ fn timeout_error() -> HttpError {
 
 struct TimedResponseBody<B> {
     inner: B,
-    permit: Mutex<Option<OwnedSemaphorePermit>>,
-    cancellation: CancellationToken,
+    permit: Mutex<Option<RequestPermit>>,
+    runtime: Arc<RuntimeState>,
+    execution: Arc<ExecutionState>,
     cancellation_wait: Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    read_idle_timeout: Duration,
+    execution_deadline: Instant,
     timeout: Mutex<Pin<Box<Sleep>>>,
+    timeout_is_request: bool,
+    waiting_since: Option<Instant>,
     ended: bool,
 }
 
 impl<B> fmt::Debug for TimedResponseBody<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TimedResponseBody")
-            .field("cancelled", &self.cancellation.is_cancelled())
+            .field("cancelled", &self.execution.cancellation.is_cancelled())
             .field("ended", &self.ended)
             .finish_non_exhaustive()
+    }
+}
+
+impl<B> TimedResponseBody<B> {
+    fn flush_wait(&mut self) {
+        if let Some(started) = self.waiting_since.take() {
+            let elapsed_us = duration_us(started.elapsed());
+            self.execution.metrics.record_network_read_us(elapsed_us);
+            self.runtime.metrics.record_network_read_us(elapsed_us);
+        }
+    }
+
+    fn release(&self) {
+        lock(&self.permit).take();
     }
 }
 
@@ -1393,23 +1995,35 @@ where
 {
     fn new(
         inner: B,
-        permit: OwnedSemaphorePermit,
-        cancellation: CancellationToken,
-        deadline: Instant,
+        permit: RequestPermit,
+        runtime: Arc<RuntimeState>,
+        execution: Arc<ExecutionState>,
+        read_idle_timeout: Duration,
+        execution_deadline: Instant,
     ) -> Self {
         let ended = inner.is_end_stream();
+        let (deadline, timeout_is_request) =
+            bounded_request_deadline(read_idle_timeout, execution_deadline);
+        let cancellation_wait = Box::pin(execution.cancellation.clone().cancelled_owned());
         Self {
             inner,
             permit: Mutex::new((!ended).then_some(permit)),
-            cancellation_wait: Mutex::new(Box::pin(cancellation.clone().cancelled_owned())),
-            cancellation,
+            runtime,
+            execution,
+            cancellation_wait: Mutex::new(cancellation_wait),
+            read_idle_timeout,
+            execution_deadline,
             timeout: Mutex::new(Box::pin(sleep_until(deadline))),
+            timeout_is_request,
+            waiting_since: None,
             ended,
         }
     }
+}
 
-    fn release(&self) {
-        lock(&self.permit).take();
+impl<B> Drop for TimedResponseBody<B> {
+    fn drop(&mut self) {
+        self.flush_wait();
     }
 }
 
@@ -1429,23 +2043,30 @@ where
             return Poll::Ready(None);
         }
         let cancelled = lock(&this.cancellation_wait).as_mut().poll(cx).is_ready();
-        if cancelled || this.cancellation.is_cancelled() {
+        if cancelled || this.execution.cancellation.is_cancelled() {
+            this.flush_wait();
             this.ended = true;
             this.release();
             return Poll::Ready(Some(Err(cancelled_error())));
         }
         if lock(&this.timeout).as_mut().poll(cx).is_ready() {
+            this.flush_wait();
+            if this.timeout_is_request {
+                record_timeout(&this.runtime, &this.execution);
+            }
             this.ended = true;
             this.release();
             return Poll::Ready(Some(Err(timeout_error())));
         }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(None) => {
+                this.flush_wait();
                 this.ended = true;
                 this.release();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
+                this.flush_wait();
                 this.ended = true;
                 this.release();
                 Poll::Ready(Some(Err(service_error(
@@ -1453,7 +2074,22 @@ where
                     "HTTPS response body failed",
                 ))))
             }
-            other => other,
+            Poll::Ready(Some(Ok(frame))) => {
+                this.flush_wait();
+                if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                    let (next_deadline, next_is_request) =
+                        bounded_request_deadline(this.read_idle_timeout, this.execution_deadline);
+                    this.timeout_is_request = next_is_request;
+                    lock(&this.timeout).as_mut().reset(next_deadline);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Pending => {
+                if this.waiting_since.is_none() {
+                    this.waiting_since = Some(Instant::now());
+                }
+                Poll::Pending
+            }
         }
     }
 
@@ -1469,20 +2105,37 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportError {
     InvalidTimeout,
+    InvalidConcurrency,
+    InvalidRetryCount,
     InvalidTrustedCa,
     InvalidUrl,
     HttpsRequired,
     BackendRegistration,
     RequestFailed,
+    ResponseInvalid,
     RequestTimedOut,
     Cancelled,
     HttpStatus(u16),
+}
+
+impl TransportError {
+    /// Returns true only for transient network/timeout/HTTP errors safe to retry.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::RequestFailed
+                | Self::RequestTimedOut
+                | Self::HttpStatus(408 | 429 | 500 | 502 | 503 | 504)
+        )
+    }
 }
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::InvalidTimeout => "transport timeouts must be non-zero and representable",
+            Self::InvalidConcurrency => "max_in_flight_requests must be between 1 and 64",
+            Self::InvalidRetryCount => "request_max_retries must be between 0 and 10",
             Self::InvalidTrustedCa => "invalid trusted CA certificate bundle",
             Self::InvalidUrl => "invalid storage URL",
             Self::HttpsRequired => {
@@ -1490,6 +2143,7 @@ impl fmt::Display for TransportError {
             }
             Self::BackendRegistration => "unable to register HTTPS Icechunk backend",
             Self::RequestFailed => "HTTPS request failed",
+            Self::ResponseInvalid => "HTTPS response validation failed",
             Self::RequestTimedOut => "HTTPS request timed out",
             Self::Cancelled => "HTTPS request cancelled",
             Self::HttpStatus(status) => {
@@ -1553,6 +2207,7 @@ mod tests {
                 }),
                 runtime: Arc::clone(&runtime.inner),
                 execution: Arc::clone(&execution.inner),
+                pending_retries: Mutex::new(HashMap::new()),
             },
             calls,
         )
@@ -1885,10 +2540,11 @@ mod tests {
         })
         .unwrap();
         let execution = runtime.start_execution().unwrap();
-        let _all_permits = Arc::clone(&runtime.inner.semaphore)
-            .acquire_many_owned(MAX_IN_FLIGHT_REQUESTS as u32)
-            .await
-            .unwrap();
+        let holder = runtime.start_execution().unwrap();
+        let mut _all_permits = Vec::new();
+        for _ in 0..DEFAULT_MAX_IN_FLIGHT_REQUESTS {
+            _all_permits.push(acquire_request_permit(&runtime.inner, &holder.inner).await.unwrap());
+        }
         let (service, calls) = instrumented_service(&runtime, &execution, ok_response());
         let task = tokio::spawn(async move { service.call(test_request()).await });
         tokio::task::yield_now().await;
@@ -1913,6 +2569,510 @@ mod tests {
         execution.cancel();
         let error = response.into_body().bytes().await.unwrap_err();
         assert!(!error.to_string().contains("example.test"));
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_idle_timeout_resets_across_chunks_and_decode_pauses() {
+        let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for chunk in [b"ab", b"cd", b"ef"] {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                stream.write_all(chunk).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+            let _ = stream.shutdown().await;
+        });
+
+        let runtime =
+            TransportRuntime::new(TransportConfig::for_tests(LOCAL_CA.as_bytes().to_vec()))
+                .unwrap();
+        let execution = runtime
+            .start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_millis(160),
+                execution_timeout: Duration::from_secs(5),
+                max_in_flight_requests: 4,
+                request_max_retries: 0,
+            })
+            .unwrap();
+        let url = format!("https://{address}/chunks/a.zarr/c/0");
+        let (mut stream, _) = open_wn3_range_at(&url, &(0..6), None, &execution)
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let mut chunks_seen = 0usize;
+        while let Some(chunk) = stream.next_chunk().await.unwrap() {
+            if !chunk.is_empty() {
+                out.extend_from_slice(&chunk);
+                chunks_seen += 1;
+                if chunks_seen == 1 {
+                    // Simulate caller-side Zstd decode wait longer than request_timeout.
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
+            }
+        }
+        server.await.unwrap();
+        assert_eq!(out, b"abcdef");
+        assert_eq!(execution.stats_snapshot().request_timeout_count, 0);
+        assert_eq!(execution.stats_snapshot().peak_in_flight_requests, 1);
+        assert!(
+            execution.stats_snapshot().max_request_duration_ms < 200,
+            "caller decode pause must not inflate max_request_duration_ms: {:?}",
+            execution.stats_snapshot()
+        );
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_idle_timeout_fires_on_stalled_body_and_records_metrics() {
+        let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server_release = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\na",
+                )
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            server_release.notified().await;
+            let _ = stream.shutdown().await;
+        });
+
+        let runtime =
+            TransportRuntime::new(TransportConfig::for_tests(LOCAL_CA.as_bytes().to_vec()))
+                .unwrap();
+        let execution = runtime
+            .start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_millis(80),
+                execution_timeout: Duration::from_secs(5),
+                max_in_flight_requests: 4,
+                request_max_retries: 0,
+            })
+            .unwrap();
+        let url = format!("https://{address}/chunks/a.zarr/c/0");
+        let (mut stream, _) = open_wn3_range_at(&url, &(0..4), None, &execution)
+            .await
+            .unwrap();
+        let first = stream.next_chunk().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"a");
+        let err = stream.next_chunk().await.unwrap_err();
+        release.notify_waiters();
+        server.await.unwrap();
+        assert_eq!(err, TransportError::RequestTimedOut);
+        assert_eq!(execution.stats_snapshot().request_timeout_count, 1);
+        assert!(execution.stats_snapshot().network_read_ms >= 50);
+        assert!(execution.stats_snapshot().max_request_duration_ms >= 50);
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn timed_response_body_idle_timeout_ignores_empty_frames() {
+        struct ScriptedBody {
+            steps: Vec<(Duration, Option<Frame<Bytes>>)>,
+            idx: usize,
+            sleep: Option<Pin<Box<Sleep>>>,
+        }
+
+        impl Body for ScriptedBody {
+            type Data = Bytes;
+            type Error = HttpError;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                let this = self.get_mut();
+                if this.idx >= this.steps.len() {
+                    return Poll::Ready(None);
+                }
+                let delay = this.steps[this.idx].0;
+                if this.sleep.is_none() {
+                    this.sleep = Some(Box::pin(sleep_until(Instant::now() + delay)));
+                }
+                if this.sleep.as_mut().unwrap().as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                this.sleep = None;
+                let frame = this.steps[this.idx].1.take();
+                this.idx += 1;
+                Poll::Ready(frame.map(Ok))
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.idx >= self.steps.len()
+            }
+
+            fn size_hint(&self) -> SizeHint {
+                SizeHint::default()
+            }
+        }
+
+        let runtime = TransportRuntime::new(TransportConfig {
+            test_mode: true,
+            request_timeout: Duration::from_millis(90),
+            ..TransportConfig::default()
+        })
+        .unwrap();
+        let execution = runtime.start_execution().unwrap();
+        let ok_body = ScriptedBody {
+            steps: vec![
+                (Duration::from_millis(55), Some(Frame::data(Bytes::from_static(b"hi")))),
+                (Duration::from_millis(55), Some(Frame::data(Bytes::from_static(b"!")))),
+            ],
+            idx: 0,
+            sleep: None,
+        };
+        let (service, _) = instrumented_service(
+            &runtime,
+            &execution,
+            http::Response::new(HttpResponseBody::new(ok_body)),
+        );
+        let resp = service.call(test_request()).await.unwrap();
+        assert_eq!(resp.into_body().bytes().await.unwrap(), Bytes::from_static(b"hi!"));
+        assert_eq!(execution.stats_snapshot().request_timeout_count, 0);
+
+        let empty_body = ScriptedBody {
+            steps: vec![
+                (Duration::from_millis(40), Some(Frame::data(Bytes::new()))),
+                (Duration::from_millis(40), Some(Frame::data(Bytes::new()))),
+                (Duration::from_millis(40), Some(Frame::data(Bytes::from_static(b"late")))),
+            ],
+            idx: 0,
+            sleep: None,
+        };
+        let exec2 = runtime.start_execution().unwrap();
+        let (service2, _) = instrumented_service(
+            &runtime,
+            &exec2,
+            http::Response::new(HttpResponseBody::new(empty_body)),
+        );
+        let resp2 = service2.call(test_request()).await.unwrap();
+        let err = resp2.into_body().bytes().await.unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(exec2.stats_snapshot().request_timeout_count, 1);
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn dynamic_max_in_flight_limits_and_raises_runtime_concurrency() {
+        let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let server_active = Arc::clone(&active);
+        let server_peak = Arc::clone(&peak);
+        let server = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..10 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                let active = Arc::clone(&server_active);
+                let peak = Arc::clone(&server_peak);
+                tasks.spawn(async move {
+                    let mut stream = acceptor.accept(stream).await.unwrap();
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        req.push(stream.read_u8().await.unwrap());
+                    }
+                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(now, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await
+                        .unwrap();
+                    let _ = stream.shutdown().await;
+                    active.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+            while let Some(res) = tasks.join_next().await {
+                res.unwrap();
+            }
+        });
+
+        let runtime =
+            TransportRuntime::new(TransportConfig::for_tests(LOCAL_CA.as_bytes().to_vec()))
+                .unwrap();
+        assert!(matches!(
+            runtime.start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_secs(1),
+                execution_timeout: Duration::from_secs(5),
+                max_in_flight_requests: 0,
+                request_max_retries: 0,
+            }),
+            Err(TransportError::InvalidConcurrency)
+        ));
+        assert!(matches!(
+            runtime.start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_secs(1),
+                execution_timeout: Duration::from_secs(5),
+                max_in_flight_requests: 65,
+                request_max_retries: 0,
+            }),
+            Err(TransportError::InvalidConcurrency)
+        ));
+        assert!(matches!(
+            runtime.start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_secs(1),
+                execution_timeout: Duration::from_secs(5),
+                max_in_flight_requests: 4,
+                request_max_retries: 11,
+            }),
+            Err(TransportError::InvalidRetryCount)
+        ));
+
+        let url = format!("https://{address}/ok");
+        let exec_low = runtime
+            .start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_secs(5),
+                execution_timeout: Duration::from_secs(10),
+                max_in_flight_requests: 2,
+                request_max_retries: 0,
+            })
+            .unwrap();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let url = url.clone();
+            let exec = exec_low.clone();
+            set.spawn(async move { https_get(&url, &exec).await.unwrap() });
+        }
+        while let Some(res) = set.join_next().await {
+            assert_eq!(res.unwrap(), b"ok");
+        }
+        assert!(peak.load(Ordering::Acquire) <= 2);
+        assert_eq!(exec_low.stats_snapshot().peak_in_flight_requests, 2);
+
+        peak.store(0, Ordering::Release);
+        let exec_high = runtime
+            .start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_secs(5),
+                execution_timeout: Duration::from_secs(10),
+                max_in_flight_requests: 4,
+                request_max_retries: 0,
+            })
+            .unwrap();
+        for _ in 0..6 {
+            let url = url.clone();
+            let exec = exec_high.clone();
+            set.spawn(async move { https_get(&url, &exec).await.unwrap() });
+        }
+        while let Some(res) = set.join_next().await {
+            assert_eq!(res.unwrap(), b"ok");
+        }
+        server.await.unwrap();
+        assert!(peak.load(Ordering::Acquire) >= 3 && peak.load(Ordering::Acquire) <= 4);
+        assert!(exec_high.stats_snapshot().peak_in_flight_requests <= 4);
+        let (rt_stats, last_stats) = runtime.stats_snapshot();
+        assert_eq!(last_stats, exec_high.stats_snapshot());
+        assert_eq!(rt_stats.peak_in_flight_requests, last_stats.peak_in_flight_requests);
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn wn3_split_range_retries_transient_errors_only() {
+        use icechunk::storage::ETag;
+
+        let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for mode in ["503", "truncated", "ok", "bad_etag"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(stream.read_u8().await.unwrap());
+                }
+                let response = match mode {
+                    "503" => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    "truncated" => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nab",
+                    "ok" => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabcd",
+                    _ => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nabcd",
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let runtime = TransportRuntime::new(TransportConfig {
+            test_mode: false,
+            trusted_ca_pem: Some(LOCAL_CA.as_bytes().to_vec()),
+            ..TransportConfig::default()
+        })
+        .unwrap();
+        let url = format!("https://{address}/chunks/a.zarr/c/0");
+        let checksum = Checksum::ETag(ETag("v1".into()));
+
+        let exec_retry = runtime
+            .start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_secs(5),
+                execution_timeout: Duration::from_secs(10),
+                max_in_flight_requests: 2,
+                request_max_retries: 2,
+            })
+            .unwrap();
+        let bytes = fetch_wn3_split_at(&url, &(0..4), Some(&checksum), 1, &exec_retry)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"abcd");
+        assert_eq!(exec_retry.stats_snapshot().request_retry_count, 2);
+
+        let exec_bad = runtime
+            .start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_secs(5),
+                execution_timeout: Duration::from_secs(10),
+                max_in_flight_requests: 2,
+                request_max_retries: 2,
+            })
+            .unwrap();
+        let err = fetch_wn3_split_at(&url, &(0..4), Some(&checksum), 1, &exec_bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err, TransportError::ResponseInvalid);
+        assert_eq!(exec_bad.stats_snapshot().request_retry_count, 0);
+        server.await.unwrap();
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_mode_forces_zero_retries_and_execution_deadline_does_not_count_request_timeout() {
+        let runtime =
+            TransportRuntime::new(TransportConfig::for_tests(LOCAL_CA.as_bytes().to_vec()))
+                .unwrap();
+        let exec = runtime
+            .start_execution_with_options(ExecutionOptions {
+                request_timeout: Duration::from_secs(5),
+                execution_timeout: Duration::from_millis(40),
+                max_in_flight_requests: 1,
+                request_max_retries: 5,
+            })
+            .unwrap();
+        assert_eq!(
+            exec.request_max_retries(),
+            0,
+            "measurement/test mode must clamp per-execution retries to zero"
+        );
+        // Hold the sole permit so a queued request expires on execution_deadline
+        // before sending anything; request_timeout_count must remain 0.
+        let holder = runtime.start_execution().unwrap();
+        let _permit = acquire_request_permit(&runtime.inner, &holder.inner)
+            .await
+            .unwrap();
+        let err = acquire_request_permit(&runtime.inner, &exec.inner)
+            .await
+            .err()
+            .expect("queued permit must time out at execution deadline");
+        assert_eq!(err, TransportError::RequestTimedOut);
+        assert_eq!(exec.stats_snapshot().request_timeout_count, 0);
+        drop(_permit);
+        assert_eq!(runtime.active_requests(), 0);
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn object_store_retries_increment_request_retry_count() {
+        let cert = CertificateDer::from_pem_slice(LOCAL_SERVER_CERT.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(LOCAL_KEY.as_bytes()).unwrap();
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(stream.read_u8().await.unwrap());
+                }
+                let response = if attempt == 0 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let runtime = TransportRuntime::new(TransportConfig {
+            test_mode: false,
+            trusted_ca_pem: Some(LOCAL_CA.as_bytes().to_vec()),
+            ..TransportConfig::default()
+        })
+        .unwrap();
+        let execution = runtime.start_execution().unwrap();
+        let storage = new_https_storage(&format!("https://{address}/"), &execution).unwrap();
+        let settings = Settings {
+            retries: Some(RetriesSettings {
+                max_tries: NonZeroU16::new(3),
+                initial_backoff_ms: Some(10),
+                max_backoff_ms: Some(50),
+            }),
+            ..Settings::default()
+        };
+        let context = icechunk::storage::StorageContext::unattributed(&settings);
+        let (mut body, _) = storage
+            .get_object(&context, "chunk", Some(&(0..4)))
+            .await
+            .unwrap();
+        let mut actual = Vec::new();
+        body.read_to_end(&mut actual).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(actual, b"abcd");
+        assert_eq!(execution.stats_snapshot().request_retry_count, 1);
         assert_eq!(runtime.active_requests(), 0);
     }
 

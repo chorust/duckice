@@ -8,10 +8,15 @@ use duckice_core::request::{
     MAX_POINTS, MAX_VARIABLES, PER_POINT_MAX_ID_BYTES, PER_SCAN_MAX_POINT_ID_BYTES,
 };
 
-pub(crate) const ABI_VERSION: u32 = 5;
+pub(crate) const ABI_VERSION: u32 = 6;
 pub(crate) const MAX_EXECUTION_TIMEOUT_SEC: u64 = 86_400;
 pub(crate) const MAX_META_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_STATISTICS: u64 = 64;
+pub(crate) const MAX_IN_FLIGHT_REQUESTS_LIMIT: u64 =
+    duckice_core::transport::MAX_MAX_IN_FLIGHT_REQUESTS as u64;
+pub(crate) const MAX_REQUEST_TIMEOUT_SEC: u64 = 86_400;
+pub(crate) const MAX_REQUEST_MAX_RETRIES: u64 =
+    duckice_core::transport::MAX_REQUEST_MAX_RETRIES as u64;
 pub(crate) const STATUS_OK: u32 = 0;
 pub(crate) const STATUS_PENDING: u32 = 1;
 pub(crate) const STATUS_BATCH: u32 = 2;
@@ -41,6 +46,7 @@ pub(crate) const FLAG_EXPLICIT_SNAPSHOT: u32 = 2;
 pub(crate) const FLAG_MATCH_NEAREST: u32 = 4;
 pub(crate) const FLAG_WIDE_VARIABLES: u32 = 8;
 pub(crate) const FLAG_PROJECTED_VARS: u32 = 16;
+pub(crate) const FLAG_REQUEST_OPTIONS: u32 = 32;
 
 pub(crate) const COLUMN_FLAG_CONSTANT: u32 = 1;
 
@@ -151,6 +157,9 @@ pub(crate) struct Request {
     pub(crate) meta_cache_bytes: u64,
     pub(crate) cache_dir: Bytes,
     pub(crate) cache_max_bytes: u64,
+    pub(crate) max_in_flight_requests: u64,
+    pub(crate) request_timeout_sec: u64,
+    pub(crate) request_max_retries: u64,
 }
 
 impl Request {
@@ -171,7 +180,8 @@ impl Request {
             | FLAG_EXPLICIT_SNAPSHOT
             | FLAG_MATCH_NEAREST
             | FLAG_WIDE_VARIABLES
-            | FLAG_PROJECTED_VARS;
+            | FLAG_PROJECTED_VARS
+            | FLAG_REQUEST_OPTIONS;
         if self.flags & !known_flags != 0 {
             return Err(AbiError::UnknownFlags(self.flags));
         }
@@ -291,6 +301,30 @@ impl Request {
                 "meta_cache_bytes exceeds the maximum of 256 MiB",
             ));
         }
+        if self.flags & FLAG_REQUEST_OPTIONS != 0 {
+            if self.max_in_flight_requests == 0
+                || self.max_in_flight_requests > MAX_IN_FLIGHT_REQUESTS_LIMIT
+            {
+                return Err(AbiError::InputLimit(
+                    "duckice_max_in_flight_requests must be between 1 and 64",
+                ));
+            }
+            if self.request_timeout_sec == 0 || self.request_timeout_sec > MAX_REQUEST_TIMEOUT_SEC {
+                return Err(AbiError::InputLimit(
+                    "duckice_request_timeout_sec must be between 1 and 86400",
+                ));
+            }
+            if self.request_max_retries > MAX_REQUEST_MAX_RETRIES {
+                return Err(AbiError::InputLimit(
+                    "duckice_request_max_retries must be between 0 and 10",
+                ));
+            }
+        } else if self.max_in_flight_requests != 0
+            || self.request_timeout_sec != 0
+            || self.request_max_retries != 0
+        {
+            return Err(AbiError::UnexpectedRequestOptions);
+        }
         Ok(())
     }
 
@@ -394,8 +428,22 @@ impl Request {
             meta_cache_bytes: self.meta_cache_bytes,
             cache_dir,
             cache_max_bytes: self.cache_max_bytes,
+            request_options: (self.flags & FLAG_REQUEST_OPTIONS != 0).then_some(
+                CopiedRequestOptions {
+                    max_in_flight_requests: self.max_in_flight_requests,
+                    request_timeout_sec: self.request_timeout_sec,
+                    request_max_retries: self.request_max_retries,
+                },
+            ),
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopiedRequestOptions {
+    pub(crate) max_in_flight_requests: u64,
+    pub(crate) request_timeout_sec: u64,
+    pub(crate) request_max_retries: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,6 +481,7 @@ pub(crate) struct CopiedRequest {
     pub(crate) meta_cache_bytes: u64,
     pub(crate) cache_dir: Vec<u8>,
     pub(crate) cache_max_bytes: u64,
+    pub(crate) request_options: Option<CopiedRequestOptions>,
 }
 
 #[repr(C)]
@@ -616,6 +665,30 @@ pub(crate) struct CacheStats {
     pub(crate) evictions: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RuntimeStats {
+    pub(crate) peak_in_flight_requests: u64,
+    pub(crate) request_timeout_count: u64,
+    pub(crate) request_retry_count: u64,
+    pub(crate) max_request_duration_ms: u64,
+    pub(crate) decode_wait_ms: u64,
+    pub(crate) network_read_ms: u64,
+}
+
+impl From<duckice_core::transport::TransportStats> for RuntimeStats {
+    fn from(stats: duckice_core::transport::TransportStats) -> Self {
+        Self {
+            peak_in_flight_requests: stats.peak_in_flight_requests,
+            request_timeout_count: stats.request_timeout_count,
+            request_retry_count: stats.request_retry_count,
+            max_request_duration_ms: stats.max_request_duration_ms,
+            decode_wait_ms: stats.decode_wait_ms,
+            network_read_ms: stats.network_read_ms,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AbiError {
     VersionMismatch {
@@ -634,6 +707,7 @@ pub(crate) enum AbiError {
     UnexpectedPoints,
     UnexpectedSnapshotFlag,
     UnexpectedMatchFlag,
+    UnexpectedRequestOptions,
     InvalidStatistic,
     InvalidVariables,
     InputLimit(&'static str),
@@ -674,7 +748,7 @@ const _: () = {
     assert!(offset_of!(Point, id) == 0);
     assert!(offset_of!(Point, latitude) == 16);
     assert!(offset_of!(Point, longitude) == 24);
-    assert!(size_of::<Request>() == 264);
+    assert!(size_of::<Request>() == 288);
     assert!(align_of::<Request>() == 8);
     assert!(offset_of!(Request, variables) == 80);
     assert!(offset_of!(Request, init_us) == 96);
@@ -688,6 +762,11 @@ const _: () = {
     assert!(offset_of!(Request, meta_cache_bytes) == 232);
     assert!(offset_of!(Request, cache_dir) == 240);
     assert!(offset_of!(Request, cache_max_bytes) == 256);
+    assert!(offset_of!(Request, max_in_flight_requests) == 264);
+    assert!(offset_of!(Request, request_timeout_sec) == 272);
+    assert!(offset_of!(Request, request_max_retries) == 280);
+    assert!(size_of::<RuntimeStats>() == 48);
+    assert!(align_of::<RuntimeStats>() == 8);
     assert!(size_of::<Column>() == 56);
     assert!(align_of::<Column>() == 8);
     assert!(size_of::<Batch>() == 24);
@@ -736,6 +815,9 @@ mod tests {
             meta_cache_bytes: 0,
             cache_dir: empty_bytes(),
             cache_max_bytes: 0,
+            max_in_flight_requests: 0,
+            request_timeout_sec: 0,
+            request_max_retries: 0,
         }
     }
 
@@ -1007,6 +1089,40 @@ mod tests {
         req.statistics = ptr::null();
         req.statistic_count = 0;
         req.meta_cache_bytes = MAX_META_CACHE_BYTES + 1;
+        assert!(matches!(req.validate_header(), Err(AbiError::InputLimit(_))));
+    }
+
+    #[test]
+    fn request_header_validates_request_options() {
+        let mut req = valid_request();
+        req.max_in_flight_requests = 4;
+        assert_eq!(req.validate_header(), Err(AbiError::UnexpectedRequestOptions));
+
+        req.flags = FLAG_REQUEST_OPTIONS;
+        req.max_in_flight_requests = 4;
+        req.request_timeout_sec = 120;
+        req.request_max_retries = 0; // explicit 0 disables retries
+        let copied = unsafe { req.copy_inputs() }.unwrap();
+        assert_eq!(
+            copied.request_options,
+            Some(CopiedRequestOptions {
+                max_in_flight_requests: 4,
+                request_timeout_sec: 120,
+                request_max_retries: 0,
+            })
+        );
+
+        req.max_in_flight_requests = 0;
+        assert!(matches!(req.validate_header(), Err(AbiError::InputLimit(_))));
+        req.max_in_flight_requests = MAX_IN_FLIGHT_REQUESTS_LIMIT + 1;
+        assert!(matches!(req.validate_header(), Err(AbiError::InputLimit(_))));
+        req.max_in_flight_requests = 8;
+        req.request_timeout_sec = 0;
+        assert!(matches!(req.validate_header(), Err(AbiError::InputLimit(_))));
+        req.request_timeout_sec = MAX_REQUEST_TIMEOUT_SEC + 1;
+        assert!(matches!(req.validate_header(), Err(AbiError::InputLimit(_))));
+        req.request_timeout_sec = 120;
+        req.request_max_retries = MAX_REQUEST_MAX_RETRIES + 1;
         assert!(matches!(req.validate_header(), Err(AbiError::InputLimit(_))));
     }
 

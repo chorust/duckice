@@ -365,6 +365,53 @@ void ApplyLiveCacheOptions(ClientContext &context, DuckIceRequest &req, std::str
 	req.cache_max_bytes = max_bytes;
 }
 
+LiveTransportOptions ReadLiveTransportOptions(ClientContext &context) {
+	LiveTransportOptions opts;
+	Value v;
+	if (context.TryGetCurrentSetting("duckice_max_in_flight_requests", v) && !v.IsNull()) {
+		opts.max_in_flight_requests = UBigIntValue::Get(v.DefaultCastAs(LogicalType::UBIGINT));
+		if (opts.max_in_flight_requests < 1ULL || opts.max_in_flight_requests > 64ULL) {
+			throw OutOfRangeException("DuckIce: duckice_max_in_flight_requests must be between 1 and 64");
+		}
+	}
+	if (context.TryGetCurrentSetting("duckice_request_timeout_sec", v) && !v.IsNull()) {
+		opts.request_timeout_sec = UBigIntValue::Get(v.DefaultCastAs(LogicalType::UBIGINT));
+		if (opts.request_timeout_sec < 1ULL || opts.request_timeout_sec > 86400ULL) {
+			throw OutOfRangeException("DuckIce: duckice_request_timeout_sec must be between 1 and 86400");
+		}
+	}
+	if (context.TryGetCurrentSetting("duckice_request_max_retries", v) && !v.IsNull()) {
+		opts.request_max_retries = UBigIntValue::Get(v.DefaultCastAs(LogicalType::UBIGINT));
+		if (opts.request_max_retries > 10ULL) {
+			throw OutOfRangeException("DuckIce: duckice_request_max_retries must be between 0 and 10");
+		}
+	}
+	return opts;
+}
+
+void ApplyLiveTransportOptions(ClientContext &context, DuckIceRequest &req) {
+	const auto opts = ReadLiveTransportOptions(context);
+	req.flags |= DUCKICE_FLAG_REQUEST_OPTIONS;
+	req.max_in_flight_requests = opts.max_in_flight_requests;
+	req.request_timeout_sec = opts.request_timeout_sec;
+	req.request_max_retries = opts.request_max_retries;
+}
+
+RuntimeStatsPair RuntimeHandle::GetRuntimeStats() {
+	RuntimeStatsPair out;
+	DuckIceError *error = nullptr;
+	uint32_t status = duckice_runtime_stats(runtime, &out.runtime, &out.last_query, &error);
+	if (status != DUCKICE_STATUS_OK) {
+		string message = ErrorText(error);
+		uint32_t code = error ? error->code : DUCKICE_ERROR_INTERNAL;
+		if (error) {
+			AbiFreeError(error);
+		}
+		throw ErrorToException(code, message);
+	}
+	return out;
+}
+
 CacheStatsPair RuntimeHandle::GetCacheStats(const std::string &cache_dir, uint64_t cache_max_bytes,
                                             uint64_t meta_cache_bytes) {
 	CacheStatsPair out;

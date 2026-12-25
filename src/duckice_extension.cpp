@@ -1059,6 +1059,7 @@ static duckdb::OperatorFinalizeResultType PointsTableFinalize(duckdb::ExecutionC
 		DuckIceRequest req = req_copy->Abi();
 		std::string cache_dir_storage;
 		ApplyLiveCacheOptions(exec_ctx.client, req, cache_dir_storage);
+		ApplyLiveTransportOptions(exec_ctx.client, req);
 		auto &runtime = RuntimeHandle::Get(exec_ctx.client);
 		state.scan = runtime.Start(req);
 		state.started = true;
@@ -1480,6 +1481,62 @@ static void ClearCachePragma(duckdb::ClientContext &context, const duckdb::Funct
 	RuntimeHandle::Get(context).ClearCache(cache_dir);
 }
 
+struct RuntimeStatsGlobalState : public duckdb::GlobalTableFunctionState {
+	RuntimeStatsPair stats;
+	bool emitted = false;
+	idx_t MaxThreads() const override {
+		return 1;
+	}
+};
+
+static duckdb::unique_ptr<duckdb::FunctionData> RuntimeStatsBind(duckdb::ClientContext &,
+                                                                 duckdb::TableFunctionBindInput &,
+                                                                 duckdb::vector<duckdb::LogicalType> &return_types,
+                                                                 ColumnNames &names) {
+	return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT,
+	                duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT,
+	                duckdb::LogicalType::BIGINT};
+	names = {"scope",
+	         "peak_in_flight_requests",
+	         "request_timeout_count",
+	         "request_retry_count",
+	         "max_request_duration_ms",
+	         "decode_wait_ms",
+	         "network_read_ms"};
+	return duckdb::make_uniq<duckdb::TableFunctionData>();
+}
+
+static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> RuntimeStatsInit(duckdb::ClientContext &context,
+                                                                             duckdb::TableFunctionInitInput &) {
+	auto state = duckdb::make_uniq<RuntimeStatsGlobalState>();
+	state->stats = RuntimeHandle::Get(context).GetRuntimeStats();
+	return std::move(state);
+}
+
+static void RuntimeStatsFunction(duckdb::ClientContext &, duckdb::TableFunctionInput &input, duckdb::DataChunk &output) {
+	auto &state = input.global_state->Cast<RuntimeStatsGlobalState>();
+	if (state.emitted) {
+		SetOutputCardinality(output, 0);
+		return;
+	}
+	state.emitted = true;
+	const char *scopes[2] = {"runtime", "last_query"};
+	const DuckIceRuntimeStats *rows[2] = {&state.stats.runtime, &state.stats.last_query};
+	auto to_i64 = [](uint64_t value) -> int64_t {
+		return static_cast<int64_t>(std::min<uint64_t>(value, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+	};
+	SetOutputCardinality(output, 2);
+	for (idx_t r = 0; r < 2; r++) {
+		output.data[0].SetValue(r, duckdb::Value(scopes[r]));
+		output.data[1].SetValue(r, duckdb::Value::BIGINT(to_i64(rows[r]->peak_in_flight_requests)));
+		output.data[2].SetValue(r, duckdb::Value::BIGINT(to_i64(rows[r]->request_timeout_count)));
+		output.data[3].SetValue(r, duckdb::Value::BIGINT(to_i64(rows[r]->request_retry_count)));
+		output.data[4].SetValue(r, duckdb::Value::BIGINT(to_i64(rows[r]->max_request_duration_ms)));
+		output.data[5].SetValue(r, duckdb::Value::BIGINT(to_i64(rows[r]->decode_wait_ms)));
+		output.data[6].SetValue(r, duckdb::Value::BIGINT(to_i64(rows[r]->network_read_ms)));
+	}
+}
+
 static void RegisterCacheOptionsAndFunctions(duckdb::ExtensionLoader &loader) {
 	auto &config = duckdb::DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption(
@@ -1500,9 +1557,30 @@ static void RegisterCacheOptionsAndFunctions(duckdb::ExtensionLoader &loader) {
 	loader.RegisterFunction(duckdb::PragmaFunction::PragmaStatement("duckice_clear_cache", ClearCachePragma));
 }
 
+static void RegisterTransportOptionsAndFunctions(duckdb::ExtensionLoader &loader) {
+	auto &config = duckdb::DBConfig::GetConfig(loader.GetDatabaseInstance());
+	config.AddExtensionOption(
+	    "duckice_max_in_flight_requests",
+	    "Maximum concurrent HTTPS requests and WN3 layer tasks (range 1..=64).",
+	    duckdb::LogicalType::UBIGINT, duckdb::Value::UBIGINT(8ULL), nullptr, duckdb::SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "duckice_request_timeout_sec",
+	    "Per-request connect/response-header and streaming read-idle timeout in seconds (range 1..=86400).",
+	    duckdb::LogicalType::UBIGINT, duckdb::Value::UBIGINT(120ULL), nullptr, duckdb::SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "duckice_request_max_retries",
+	    "Maximum retry attempts per WN3 layer stream on transient errors (range 0..=10; forced to 0 in measurement/test builds).",
+	    duckdb::LogicalType::UBIGINT, duckdb::Value::UBIGINT(2ULL), nullptr, duckdb::SetScope::GLOBAL);
+
+	duckdb::TableFunction runtime_stats_fn("duckice_runtime_stats", {}, RuntimeStatsFunction, RuntimeStatsBind,
+	                                       RuntimeStatsInit);
+	loader.RegisterFunction(runtime_stats_fn);
+}
+
 static void LoadInternal(duckdb::ExtensionLoader &loader) {
 	loader.SetDescription("Read-only Icechunk data access for DuckDB.");
 	RegisterCacheOptionsAndFunctions(loader);
+	RegisterTransportOptionsAndFunctions(loader);
 	RegisterReadFunctions(loader);
 #ifdef DUCKICE_TESTING
 	RegisterProbeFunctions(loader);

@@ -1414,10 +1414,14 @@ where
         Fut: Future<Output = Result<(), E>>,
     {
         if self.row_count == 0 {
-            return Ok(ReadStats {
+            let mut stats = ReadStats {
                 peak_buffer_bytes: self.projected_buffer_bytes,
                 ..ReadStats::default()
-            });
+            };
+            if let Some(texec) = &self.transport_execution {
+                stats.apply_transport_stats(texec.stats_snapshot());
+            }
+            return Ok(stats);
         }
         if !self.is_statistical() {
             let (result, stats) = self.read_all(execution).await?;
@@ -1426,8 +1430,13 @@ where
             }
             return Ok(stats);
         }
-        self.read_statistical_stream(execution, cancel_token, emit)
-            .await
+        let mut stats = self
+            .read_statistical_stream(execution, cancel_token, emit)
+            .await?;
+        if let Some(texec) = &self.transport_execution {
+            stats.apply_transport_stats(texec.stats_snapshot());
+        }
+        Ok(stats)
     }
 
     /// Decode every planned chunk of every variable once into dense columnar
@@ -1453,6 +1462,9 @@ where
                     &mut stats,
                 )
                 .await?;
+            if let Some(texec) = &self.transport_execution {
+                stats.apply_transport_stats(texec.stats_snapshot());
+            }
             return Ok((result, stats));
         }
 
@@ -1460,6 +1472,7 @@ where
         let mut result = self.build_window(&self.leads, self.statistic_labels.first().map(String::as_str))?;
         let options = CodecOptions::default();
 
+        let mut local_decode_wait_us = 0u64;
         for (var_idx, var) in self.variables.iter().enumerate() {
             if !var.projected {
                 continue;
@@ -1467,7 +1480,13 @@ where
             let col_values = &mut result.values[var_idx];
             let col_validity = &mut result.validities[var_idx];
             for task in &var.blocks.tasks {
+                let wait_started = std::time::Instant::now();
                 let _permit = execution.acquire_decode_permit().await?;
+                let wait_us = wait_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                local_decode_wait_us = local_decode_wait_us.saturating_add(wait_us);
+                if let Some(texec) = &self.transport_execution {
+                    texec.record_decode_wait_us(wait_us);
+                }
                 let shape = task.shape.to_array();
                 let (lat_lo, lat_hi, lon_lo, lon_hi) = task.points.iter().fold(
                     (u64::MAX, 0, u64::MAX, 0),
@@ -1557,6 +1576,10 @@ where
                 stats.decoded_elements += decoded.len();
             }
         }
+        stats.decode_wait_ms = local_decode_wait_us / 1000;
+        if let Some(texec) = &self.transport_execution {
+            stats.apply_transport_stats(texec.stats_snapshot());
+        }
 
         Ok((result, stats))
     }
@@ -1579,6 +1602,29 @@ pub struct ReadStats {
     pub fetch_us: u64,
     /// Cumulative decode duration across statistical layer decodes (microseconds).
     pub decode_us: u64,
+    /// Peak concurrent HTTPS requests admitted for this execution.
+    pub peak_in_flight_requests: u64,
+    /// Number of HTTPS request timeouts observed during this execution.
+    pub request_timeout_count: u64,
+    /// Number of retry attempts issued for transient request failures.
+    pub request_retry_count: u64,
+    /// Duration of the slowest request (milliseconds).
+    pub max_request_duration_ms: u64,
+    /// Cumulative time spent waiting for decode permits (milliseconds).
+    pub decode_wait_ms: u64,
+    /// Cumulative time spent waiting on network I/O (milliseconds).
+    pub network_read_ms: u64,
+}
+
+impl ReadStats {
+    pub fn apply_transport_stats(&mut self, transport: crate::transport::TransportStats) {
+        self.peak_in_flight_requests = transport.peak_in_flight_requests;
+        self.request_timeout_count = transport.request_timeout_count;
+        self.request_retry_count = transport.request_retry_count;
+        self.max_request_duration_ms = transport.max_request_duration_ms;
+        self.decode_wait_ms = transport.decode_wait_ms;
+        self.network_read_ms = transport.network_read_ms;
+    }
 }
 
 /// Pre-decoded latitude/longitude axes returned by [`MultiReader::read_axes`].

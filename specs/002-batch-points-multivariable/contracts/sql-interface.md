@@ -58,6 +58,19 @@ read_icechunk_points(source VARCHAR, points_table TABLE, <共享参数>, match :
 - `PRAGMA duckice_clear_cache`：清空内存元数据缓存，并删除 `duckice_cache_dir` 下所有 `.ditl` 与过期（`>= 60s`）`.tmp` 文件。
 - `enable_external_access = false` 始终在任何内存或本地瓦片缓存查询之前拒绝。
 
+### 传输并发、超时与运行时可观测性
+
+额外注册 3 个 `GLOBAL` DuckDB 扩展选项（同样在 `init_global` / `PointsTableFinalize` 实时读取，不冻结在绑定数据中；越界报 `OutOfRangeException` / `resource`）：
+
+| 选项 | 类型 | 默认值 | 约束与语义 |
+|---|---|---|---|
+| `duckice_max_in_flight_requests` | `UBIGINT` | `8` | 范围 `1..=64`；同时限制 HTTPS 最大在途请求数与 WN3 统计层任务并发（动态更新共享运行时限流上限）；STAC 子目录请求并发取 `min(4, duckice_max_in_flight_requests)` |
+| `duckice_request_timeout_sec` | `UBIGINT` | `120` | 范围 `1..=86400`；分别约束单次请求的建连/等待响应头超时与流式读取空闲超时（每次收到非空数据块重置，不计入调用侧 Zstd 解码暂停，仍受 `execution_timeout_sec` 封顶）；同时作用于 STAC 目录请求 |
+| `duckice_request_max_retries` | `UBIGINT` | `2` | 范围 `0..=10`；WN3 虚拟层与原生层流式读取遇到瞬时网络错误、空闲超时或 `408/429/5xx` 时的最大指数退避重试次数（重试前重置解码器且不重复扣减预算/写入结果）；`0` 关闭重试；测量/测试构建（`test-probes`）强制归 `0` |
+
+运行时统计诊断函数（本地查询，不联网）：
+- `duckice_runtime_stats()` → `TABLE(scope VARCHAR, peak_in_flight_requests BIGINT, request_timeout_count BIGINT, request_retry_count BIGINT, max_request_duration_ms BIGINT, decode_wait_ms BIGINT, network_read_ms BIGINT)`，固定返回 `'runtime'`（实例累计/峰值）与 `'last_query'`（最近一次执行）两行。`request_timeout_count` 仅计单请求建连/空闲超时（不把 `execution_timeout_sec` 整体到期混入）；`max_request_duration_ms` 仅计单次网络请求耗时（不含调用侧解码等待与解压）；`request_retry_count` 覆盖 WN3 虚拟层、原生层与 `object_store` 重试。
+
 ### 执行超时
 
 `read_icechunk`、`read_icechunk_regions` 和 `read_icechunk_points` 均接受可选的 `BIGINT` 命名参数 `execution_timeout_sec`，取值范围为 `1..=86400` 秒。省略时使用 300 秒。显式 `NULL` 和越界值在绑定时拒绝。超时覆盖本次读取执行，单次 HTTP 请求仍受独立的请求超时约束。执行超时按 `resource`（9）报告。

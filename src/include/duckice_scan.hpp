@@ -66,11 +66,24 @@ struct CacheStatsPair {
 	DuckIceCacheStats tiles{};
 };
 
-// Populate live cache settings from DuckDB options onto `req`.
+struct RuntimeStatsPair {
+	DuckIceRuntimeStats runtime{};
+	DuckIceRuntimeStats last_query{};
+};
+
+struct LiveTransportOptions {
+	uint64_t max_in_flight_requests = 8ULL;
+	uint64_t request_timeout_sec = 120ULL;
+	uint64_t request_max_retries = 2ULL;
+};
+
+// Populate live cache/transport settings from DuckDB options onto `req`.
 // `cache_dir_storage` must outlive `runtime.Start(req)`.
 void ApplyLiveCacheOptions(duckdb::ClientContext &context, DuckIceRequest &req, std::string &cache_dir_storage);
+void ApplyLiveTransportOptions(duckdb::ClientContext &context, DuckIceRequest &req);
 void ReadLiveCacheOptions(duckdb::ClientContext &context, uint64_t &meta_cache_bytes, std::string &cache_dir,
                           uint64_t &cache_max_bytes);
+LiveTransportOptions ReadLiveTransportOptions(duckdb::ClientContext &context);
 
 // One Rust runtime per DuckDB DatabaseInstance. The handle is attached to the
 // database so every connection in the instance shares the bounded runtime.
@@ -82,6 +95,7 @@ public:
 	// synchronous failure.
 	DuckIceScan *Start(const DuckIceRequest &request);
 	CacheStatsPair GetCacheStats(const std::string &cache_dir, uint64_t cache_max_bytes, uint64_t meta_cache_bytes);
+	RuntimeStatsPair GetRuntimeStats();
 	void ClearCache(const std::string &cache_dir);
 	void Shutdown();
 

@@ -232,6 +232,7 @@ PRAGMA duckice_clear_cache;
 | `icechunk_catalog(catalog_url)` | 列出 STAC 目录下的集合与仓库 URI | — | `catalog_url`（位置参数） |
 | `icechunk_variables(collection_id, catalog_url := ...)` | 查看指定集合的变量提示 | — | `collection_id`, `catalog_url` |
 | `duckice_cache_stats()` | 返回 `'meta_memory'` 与 `'local_tiles'` 两行缓存统计 | — | 无参数 |
+| `duckice_runtime_stats()` | 返回 `'runtime'` 与 `'last_query'` 两行请求并发、超时、重试与耗时统计 | — | 无参数 |
 | `PRAGMA duckice_clear_cache` | 清空内存元数据缓存及 `duckice_cache_dir` 下 `.ditl` 与过期 `.tmp` | — | 无参数 |
 
 ### 核心参数与预算上限
@@ -246,10 +247,13 @@ PRAGMA duckice_clear_cache;
 | `execution_timeout_sec` | `BIGINT` | 默认 `300`；`1..=86400` | 单次读取执行超时，独立于单次 HTTP 请求超时 |
 | 掩膜/任务表 / 结果与解码缓冲 | 内存预算 | `64 MiB` / `128 MiB` | 超限在读取前或执行期以 `resource` 报错 |
 
-### 全局缓存选项（`GLOBAL`）
+### 全局选项（`GLOBAL`）
 
 | 选项 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
+| `duckice_max_in_flight_requests` | `UBIGINT` | `8` | 范围 `1..=64`；同时限制 HTTPS 最大在途请求数与 WN3 统计层并发任务数（STAC 子请求取 `min(4, 该值)`） |
+| `duckice_request_timeout_sec` | `UBIGINT` | `120` | 范围 `1..=86400`；用于单次请求的建连/响应头超时与流式读取空闲超时（每次收到非空数据重置，受 `execution_timeout_sec` 封顶，同时作用于 STAC 目录请求） |
+| `duckice_request_max_retries` | `UBIGINT` | `2` | 范围 `0..=10`；WN3 虚拟层与原生层流式读取在瞬时网络错误、超时或 `408/429/5xx` 下的最大退避重试次数（`0` 关闭重试；测量/测试构建强制归 `0`） |
 | `duckice_meta_cache_bytes` | `UBIGINT` | `33554432`（32 MiB） | 范围 `0..=268435456`（256 MiB）；`0` 完全关闭。Tier 1（约 3/8）存坐标与层引用表，Tier 2（约 5/8）存 `snapshots/*`、`manifests/*`、`repo@snap:<id>`；绝不缓存 `main` `/repo` 或变量块 |
 | `duckice_cache_dir` | `VARCHAR` | `''`（关闭） | 留空保证零磁盘 I/O；已存在但非目录路径报错 |
 | `duckice_cache_max_bytes` | `UBIGINT` | `2147483648`（2 GiB） | `0` 关闭 `.ditl` 瓦片读写；跨进程 `flock` LRU，超限回落至 90% |

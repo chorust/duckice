@@ -83,6 +83,45 @@ def main() -> int:
         check("shared transport admits concurrent requests and caps them at eight", 1 < peak <= 8, f"max_in_flight={peak}; requests={len(server.logs)}")
         check("every concurrent request returns one successful response", len(server.logs) == 12 and all(item.status == 200 for item in server.logs), f"statuses={[item.status for item in server.logs]}")
 
+        # Dynamic duckice_max_in_flight_requests caps concurrent requests live.
+        conn.execute("SET duckice_max_in_flight_requests = 2")
+        workers_low = [threading.Thread(target=concurrent_read, daemon=True) for _ in range(6)]
+        barrier = threading.Barrier(6)
+        errors.clear()
+        server.reset_logs()
+        for worker in workers_low:
+            worker.start()
+        for worker in workers_low:
+            worker.join(timeout=20)
+        check("six concurrent scans with limit 2 terminate and succeed", all(not worker.is_alive() for worker in workers_low) and not errors, str(errors[:3]))
+        peak_low = maximum_in_flight(server.logs)
+        check("duckice_max_in_flight_requests=2 caps peak concurrency at two", 1 <= peak_low <= 2, f"max_in_flight={peak_low}; requests={len(server.logs)}")
+
+        stats_rows = conn.execute(
+            "SELECT scope, peak_in_flight_requests, request_timeout_count, request_retry_count, max_request_duration_ms, decode_wait_ms, network_read_ms FROM duckice_runtime_stats()"
+        ).fetchall()
+        stats_map = {row[0]: row[1:] for row in stats_rows}
+        check("duckice_runtime_stats exposes runtime and last_query rows", set(stats_map.keys()) == {"runtime", "last_query"}, str(stats_rows))
+        check("runtime stats record bounded peak concurrency and non-negative timings", stats_map["runtime"][0] >= 1 and stats_map["last_query"][0] <= 2 and all(v >= 0 for v in stats_map["runtime"]) and all(v >= 0 for v in stats_map["last_query"]), str(stats_rows))
+
+        for bad_sql in [
+            "SET duckice_max_in_flight_requests = 0",
+            "SET duckice_max_in_flight_requests = 65",
+            "SET duckice_request_timeout_sec = 0",
+            "SET duckice_request_timeout_sec = 86401",
+            "SET duckice_request_max_retries = 11",
+        ]:
+            conn.execute(bad_sql)
+            try:
+                conn.execute(f"SELECT marker FROM duckice_test_https('{server.marker_url}')").fetchall()
+            except Exception as exc:
+                check(f"rejects out-of-range option ({bad_sql})", "between" in str(exc).lower() or "out of range" in str(exc).lower(), str(exc))
+            else:
+                raise Failure(f"out-of-range option unexpectedly succeeded: {bad_sql}")
+            conn.execute("SET duckice_max_in_flight_requests = 8")
+            conn.execute("SET duckice_request_timeout_sec = 120")
+            conn.execute("SET duckice_request_max_retries = 2")
+
         # The C++ preflight rejects an oversized WKB before any repository or
         # coordinate request can be sent.
         server.reset_logs()

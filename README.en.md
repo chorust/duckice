@@ -232,6 +232,7 @@ Cold populate overhead: `0.1°` 24 lead moved from `25.963s` to `27.354s` (`+1.3
 | `icechunk_catalog(catalog_url)` | List collections and repository URIs from a STAC catalog | — | `catalog_url` (positional) |
 | `icechunk_variables(collection_id, catalog_url := ...)` | Inspect variable hints for a collection | — | `collection_id`, `catalog_url` |
 | `duckice_cache_stats()` | Return `'meta_memory'` and `'local_tiles'` cache statistics | — | none |
+| `duckice_runtime_stats()` | Return `'runtime'` and `'last_query'` request concurrency, timeout, retry, and timing stats | — | none |
 | `PRAGMA duckice_clear_cache` | Clear RAM metadata cache and `.ditl` / stale `.tmp` files under `duckice_cache_dir` | — | none |
 
 ### Key parameters and budgets
@@ -246,10 +247,13 @@ Cold populate overhead: `0.1°` 24 lead moved from `25.963s` to `27.354s` (`+1.3
 | `execution_timeout_sec` | `BIGINT` | `300`; `1..=86400` | Per-query execution timeout, separate from per-HTTP-request timeout |
 | Mask/task table / decode working buffers | Memory | `64 MiB` / `128 MiB` | Fails with `resource` error when exceeded |
 
-### Global cache options (`GLOBAL`)
+### Global options (`GLOBAL`)
 
 | Option | Type | Default | Notes |
 |---|---|---|---|
+| `duckice_max_in_flight_requests` | `UBIGINT` | `8` | Range `1..=64`; bounds both in-flight HTTPS requests and WN3 statistical layer task concurrency (STAC child requests use `min(4, value)`) |
+| `duckice_request_timeout_sec` | `UBIGINT` | `120` | Range `1..=86400`; bounds connect/response-header wait and per-chunk streaming read-idle wait (reset on each non-empty data chunk, capped by `execution_timeout_sec`; also applies to STAC catalog requests) |
+| `duckice_request_max_retries` | `UBIGINT` | `2` | Range `0..=10`; max backoff retries per WN3 virtual or native layer stream on transient network errors, timeouts, or `408/429/5xx` (`0` disables retries; forced to `0` in measurement/test builds) |
 | `duckice_meta_cache_bytes` | `UBIGINT` | `33554432` (32 MiB) | Range `0..=268435456` (256 MiB); `0` disables caching. Tier 1 (~3/8): compressed coords and layer refs; Tier 2 (~5/8): `snapshots/*`, `manifests/*`, `repo@snap:<id>`. Never caches `main` `/repo` or variable chunks |
 | `duckice_cache_dir` | `VARCHAR` | `''` (disabled) | Empty performs zero disk I/O; existing non-directory path errors |
 | `duckice_cache_max_bytes` | `UBIGINT` | `2147483648` (2 GiB) | `0` disables `.ditl` reads/writes; cross-process `flock` LRU down to 90% |

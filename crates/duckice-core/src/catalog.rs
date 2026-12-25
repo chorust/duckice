@@ -7,18 +7,16 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     sync::Arc,
-    time::Duration,
 };
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
+use tokio::{sync::Semaphore, task::JoinSet};
 use url::Url;
 
 use crate::transport::{self, ExecutionContext, TransportError};
 
 const MAX_CONCURRENT_CHILD_REQUESTS: usize = 4;
-const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const ICECHUNK_MEDIA_TYPE: &str = "application/x-icechunk";
 
 /// Status hint shown by catalog and variable discovery.
@@ -146,14 +144,7 @@ impl std::error::Error for CatalogError {}
 /// Fetch and parse one anonymous HTTPS STAC JSON document.
 pub async fn fetch_json(url: &str, execution: &ExecutionContext) -> Result<Value, CatalogError> {
     let url = parse_https_url(url)?;
-    timeout(CATALOG_REQUEST_TIMEOUT, fetch_json_at(&url, execution))
-        .await
-        .map_err(|_| {
-            CatalogError::Transport(format!(
-                "STAC request to {} timed out",
-                redacted_origin(&url)
-            ))
-        })?
+    fetch_json_at(&url, execution).await
 }
 
 /// Discover direct child Collections in a STAC Catalog.
@@ -316,7 +307,10 @@ async fn discover_with_fetcher(
         jobs.push((row_index, child_url));
     }
 
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CHILD_REQUESTS));
+    let child_concurrency = execution
+        .max_in_flight_requests()
+        .min(MAX_CONCURRENT_CHILD_REQUESTS);
+    let semaphore = Arc::new(Semaphore::new(child_concurrency));
     let mut tasks = JoinSet::new();
     for (row_index, child_url) in jobs {
         let fetcher = Arc::clone(&fetcher);
@@ -381,14 +375,7 @@ async fn fetch_document(
     url: &Url,
     execution: &ExecutionContext,
 ) -> Result<Value, CatalogError> {
-    timeout(CATALOG_REQUEST_TIMEOUT, fetcher.fetch(url, execution))
-        .await
-        .map_err(|_| {
-            CatalogError::Transport(format!(
-                "STAC request to {} timed out",
-                redacted_origin(url)
-            ))
-        })?
+    fetcher.fetch(url, execution).await
 }
 
 async fn fetch_json_at(url: &Url, execution: &ExecutionContext) -> Result<Value, CatalogError> {
@@ -1049,5 +1036,71 @@ mod tests {
             .find(|hint| hint.variable.as_deref() == Some("humidity"))
             .unwrap();
         assert_eq!(humidity.units, None);
+    }
+
+    #[tokio::test]
+    async fn discover_caps_child_concurrency_by_execution_max_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct SlowCountingFetcher {
+            root_url: String,
+            active: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Fetcher for SlowCountingFetcher {
+            async fn fetch(
+                &self,
+                url: &Url,
+                _execution: &ExecutionContext,
+            ) -> Result<Value, CatalogError> {
+                if url.as_str() == self.root_url {
+                    let links: Vec<_> = (0..6)
+                        .map(|i| json!({"rel": "child", "href": format!("col-{i}.json")}))
+                        .collect();
+                    return Ok(root(Value::Array(links)));
+                }
+                let now = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak.fetch_max(now, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.active.fetch_sub(1, Ordering::AcqRel);
+                let id = url.path().trim_start_matches('/').trim_end_matches(".json");
+                Ok(collection(id, json!({"repo": asset(id)})))
+            }
+        }
+
+        let root_url = "https://stac.example/catalog.json";
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let fetcher: Arc<dyn Fetcher> = Arc::new(SlowCountingFetcher {
+            root_url: root_url.to_owned(),
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+        });
+        let runtime = TransportRuntime::new(TransportConfig {
+            test_mode: true,
+            ..TransportConfig::default()
+        })
+        .unwrap();
+        let exec = runtime
+            .start_execution_with_options(crate::transport::ExecutionOptions {
+                request_timeout: Duration::from_secs(5),
+                execution_timeout: Duration::from_secs(10),
+                max_in_flight_requests: 2,
+                request_max_retries: 0,
+            })
+            .unwrap();
+        let url = parse_https_url(root_url).unwrap();
+        let entries = discover_with_fetcher(root_url.to_owned(), url, &exec, fetcher)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 6);
+        assert!(
+            peak.load(Ordering::Acquire) <= 2,
+            "catalog child concurrency exceeded max_in_flight_requests: peak={}",
+            peak.load(Ordering::Acquire)
+        );
     }
 }

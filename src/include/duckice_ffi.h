@@ -54,6 +54,9 @@ typedef struct DuckIceRequest {
     uint64_t meta_cache_bytes; /* 0 disables in-memory meta cache */
     DuckIceBytes cache_dir; /* {NULL, 0} disables local tile cache */
     uint64_t cache_max_bytes; /* 0 disables local tile cache */
+    uint64_t max_in_flight_requests; /* valid when DUCKICE_FLAG_REQUEST_OPTIONS is set (1..=64) */
+    uint64_t request_timeout_sec; /* valid when DUCKICE_FLAG_REQUEST_OPTIONS is set (1..=86400) */
+    uint64_t request_max_retries; /* valid when DUCKICE_FLAG_REQUEST_OPTIONS is set (0..=10) */
 } DuckIceRequest;
 
 typedef struct DuckIceColumn {
@@ -88,8 +91,17 @@ typedef struct DuckIceCacheStats {
     uint64_t evictions;
 } DuckIceCacheStats;
 
+typedef struct DuckIceRuntimeStats {
+    uint64_t peak_in_flight_requests;
+    uint64_t request_timeout_count;
+    uint64_t request_retry_count;
+    uint64_t max_request_duration_ms;
+    uint64_t decode_wait_ms;
+    uint64_t network_read_ms;
+} DuckIceRuntimeStats;
+
 enum DuckIceAbiVersion {
-    DUCKICE_ABI_VERSION = 5,
+    DUCKICE_ABI_VERSION = 6,
 };
 
 enum DuckIceStatus {
@@ -106,6 +118,7 @@ enum DuckIceRequestFlags {
     DUCKICE_FLAG_MATCH_NEAREST = 4,
     DUCKICE_FLAG_WIDE_VARIABLES = 8,
     DUCKICE_FLAG_PROJECTED_VARS = 16,
+    DUCKICE_FLAG_REQUEST_OPTIONS = 32,
 };
 
 enum DuckIceColumnFlags {
@@ -180,6 +193,11 @@ uint32_t duckice_cache_clear(
     DuckIceRuntime *runtime,
     DuckIceBytes cache_dir,
     DuckIceError **err);
+uint32_t duckice_runtime_stats(
+    DuckIceRuntime *runtime,
+    DuckIceRuntimeStats *out_runtime,
+    DuckIceRuntimeStats *out_last_query,
+    DuckIceError **err);
 
 #ifdef __cplusplus
 } /* extern "C" */
@@ -193,7 +211,7 @@ static_assert(alignof(DuckIcePoint) == 8, "DuckIcePoint alignment changed");
 static_assert(offsetof(DuckIcePoint, id) == 0, "DuckIcePoint.id offset changed");
 static_assert(offsetof(DuckIcePoint, latitude) == 16, "DuckIcePoint.latitude offset changed");
 static_assert(offsetof(DuckIcePoint, longitude) == 24, "DuckIcePoint.longitude offset changed");
-static_assert(sizeof(DuckIceRequest) == 264, "DuckIceRequest layout changed");
+static_assert(sizeof(DuckIceRequest) == 288, "DuckIceRequest layout changed");
 static_assert(alignof(DuckIceRequest) == 8, "DuckIceRequest alignment changed");
 static_assert(offsetof(DuckIceRequest, variables) == 80, "DuckIceRequest.variables offset changed");
 static_assert(offsetof(DuckIceRequest, init_us) == 96, "DuckIceRequest.init_us offset changed");
@@ -207,6 +225,11 @@ static_assert(offsetof(DuckIceRequest, statistic_count) == 224, "DuckIceRequest.
 static_assert(offsetof(DuckIceRequest, meta_cache_bytes) == 232, "DuckIceRequest.meta_cache_bytes offset changed");
 static_assert(offsetof(DuckIceRequest, cache_dir) == 240, "DuckIceRequest.cache_dir offset changed");
 static_assert(offsetof(DuckIceRequest, cache_max_bytes) == 256, "DuckIceRequest.cache_max_bytes offset changed");
+static_assert(offsetof(DuckIceRequest, max_in_flight_requests) == 264, "DuckIceRequest.max_in_flight_requests offset changed");
+static_assert(offsetof(DuckIceRequest, request_timeout_sec) == 272, "DuckIceRequest.request_timeout_sec offset changed");
+static_assert(offsetof(DuckIceRequest, request_max_retries) == 280, "DuckIceRequest.request_max_retries offset changed");
+static_assert(sizeof(DuckIceRuntimeStats) == 48, "DuckIceRuntimeStats layout changed");
+static_assert(alignof(DuckIceRuntimeStats) == 8, "DuckIceRuntimeStats alignment changed");
 static_assert(sizeof(DuckIceColumn) == 56, "DuckIceColumn layout changed");
 static_assert(alignof(DuckIceColumn) == 8, "DuckIceColumn alignment changed");
 static_assert(sizeof(DuckIceBatch) == 24, "DuckIceBatch layout changed");
