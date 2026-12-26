@@ -35,10 +35,10 @@ SELECT version();
 PRAGMA platform;
 ```
 
-From [GitHub Releases](https://github.com/chorust/duckice/releases), download `SHA256SUMS` and the ZIP matching your DuckDB version and platform (example for DuckIce v0.4.4 / DuckDB v2.0.1 / macOS ARM64):
+From [GitHub Releases](https://github.com/chorust/duckice/releases), download `SHA256SUMS` and the ZIP matching your DuckDB version and platform (example for DuckIce v0.4.5 / DuckDB v2.0.1 / macOS ARM64):
 
 ```sh
-package=duckice-v0.4.4-duckdb-v2.0.1-osx_arm64.zip
+package=duckice-v0.4.5-duckdb-v2.0.1-osx_arm64.zip
 grep -F "  $package" SHA256SUMS | shasum -a 256 -c
 unzip "$package"
 duckdb -unsigned -c "LOAD './duckice.duckdb_extension';"
