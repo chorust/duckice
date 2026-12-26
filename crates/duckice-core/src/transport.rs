@@ -1543,7 +1543,10 @@ fn build_reqwest_client(
     if let Some(pem) = trusted_ca_pem {
         let certs =
             reqwest::Certificate::from_pem_bundle(pem).map_err(|_| TransportError::InvalidTrustedCa)?;
-        builder = if test_mode {
+        // macOS Security.framework (via rustls-platform-verifier) rejects the
+        // self-signed loopback test CA when merged with tls_certs_merge; unit
+        // tests always verify against the supplied root with WebPKI directly.
+        builder = if test_mode || cfg!(test) {
             builder.tls_certs_only(certs)
         } else {
             builder.tls_certs_merge(certs)
